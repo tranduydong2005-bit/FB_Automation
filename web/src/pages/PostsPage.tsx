@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Send,
   Trash2,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -32,6 +33,7 @@ import {
   getPostTypeLabel,
   StatusBadge,
 } from '../components/StatusBadge';
+import { TargetInsightsModal } from '../components/TargetInsightsModal';
 import { useAuth } from '../context/AuthContext';
 import { postsApi } from '../lib/api';
 import type {
@@ -95,6 +97,8 @@ export function PostsPage() {
   const [viewingPost, setViewingPost] = useState<PostDto | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [insightsTargetId, setInsightsTargetId] = useState<string | null>(null);
+  const [insightsIncludeDryRun, setInsightsIncludeDryRun] = useState(false);
 
   // Publish Now modal
   const [publishModalPost, setPublishModalPost] = useState<PostDto | null>(null);
@@ -1027,6 +1031,19 @@ export function PostsPage() {
                                 </div>
 
                                 <div className="flex items-center gap-1.5">
+                                  {target.status === 'published' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setInsightsIncludeDryRun(target.is_dry_run);
+                                        setInsightsTargetId(target.id);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100"
+                                    >
+                                      <TrendingUp className="h-3 w-3" />
+                                      Insights
+                                    </button>
+                                  )}
                                   {canRetry && (
                                     <button
                                       type="button"
@@ -1270,6 +1287,15 @@ export function PostsPage() {
             </div>
           </form>
         </div>
+      )}
+
+      {insightsTargetId && (
+        <TargetInsightsModal
+          targetId={insightsTargetId}
+          initialIncludeDryRun={insightsIncludeDryRun}
+          onClose={() => setInsightsTargetId(null)}
+          onSyncQueued={(msg) => setFeedback(msg)}
+        />
       )}
     </div>
   );

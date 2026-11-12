@@ -41,10 +41,10 @@ const PHASE_2_ITEMS: NavItem[] = [
 ];
 
 const PHASE_3_ITEMS: NavItem[] = [
-  { to: '/coming-soon/insights', label: 'Thống kê Insights', icon: TrendingUp, badge: 'Đợt 3' },
-  { to: '/coming-soon/alerts', label: 'Cảnh báo vận hành', icon: Bell, badge: 'Đợt 3' },
-  { to: '/coming-soon/users', label: 'Người dùng & Quyền', icon: Users, adminOnly: true, badge: 'Đợt 3' },
-  { to: '/coming-soon/audit-logs', label: 'Audit Logs', icon: History, adminOnly: true, badge: 'Đợt 3' },
+  { to: '/insights', label: 'Thống kê Insights', icon: TrendingUp },
+  { to: '/alerts', label: 'Cảnh báo vận hành', icon: Bell },
+  { to: '/users', label: 'Người dùng & Quyền', icon: Users, adminOnly: true },
+  { to: '/audit-logs', label: 'Audit Logs', icon: History, adminOnly: true },
 ];
 
 export function AppLayout() {

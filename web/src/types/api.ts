@@ -320,3 +320,124 @@ export interface RecurringScheduleDto {
   created_at: string;
   updated_at: string;
 }
+
+// ===== Đợt 3: Insights, Alerts, Users/Page Permissions, Audit Logs =====
+
+export interface InsightSnapshotDto {
+  id: string;
+  post_target_id: string;
+  page_id: string;
+  fb_post_id: string;
+  fetched_at: string;
+  reactions_count: number;
+  comments_count: number;
+  shares_count: number;
+  reach_count: number | null;
+  reach_metric_name: string | null;
+  raw_insights_payload: Record<string, unknown>;
+  deprecated_metrics: string[];
+  is_dry_run: boolean;
+}
+
+export interface PageInsightsSummaryData {
+  page: {
+    id: string;
+    fb_page_id: string;
+    page_name: string;
+    configured_insight_metrics: string[];
+  };
+  include_dry_run: boolean;
+  summary: {
+    total_snapshots: number;
+    total_posts_tracked: number;
+    total_reactions: number;
+    total_comments: number;
+    total_shares: number;
+    total_reach: number;
+    latest_fetched_at: string | null;
+    deprecated_metrics: string[];
+  };
+  items: InsightSnapshotDto[];
+}
+
+export interface PostTargetInsightsData {
+  target: {
+    id: string;
+    post_id: string;
+    page_id: string;
+    page_name: string;
+    fb_page_id: string;
+    fb_post_id: string | null;
+    status: PostTargetStatus;
+    is_dry_run: boolean;
+  };
+  items: InsightSnapshotDto[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+export type AlertSeverity = 'info' | 'warning' | 'critical';
+export type AlertType =
+  | 'REAUTH_REQUIRED'
+  | 'PAGE_PAUSED_368'
+  | 'PAGE_REVOKED'
+  | 'RATE_LIMIT_BUC_80001'
+  | 'STUCK_POST_UNCONFIRMED'
+  | 'INSIGHT_METRIC_DEPRECATED';
+
+export interface SystemAlertDto {
+  id: string;
+  alert_type: AlertType;
+  severity: AlertSeverity;
+  connected_account_id: string | null;
+  page_id: string | null;
+  page_name: string | null;
+  post_target_id: string | null;
+  title: string;
+  message: string;
+  action_instructions: string | null;
+  is_resolved: boolean;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  created_at: string;
+}
+
+export interface ManagedUserDto {
+  id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+  failed_login_attempts: number;
+  last_failed_login_at: string | null;
+  locked_until: string | null;
+  last_login_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserPagePermissionItem {
+  page_id: string;
+  fb_page_id: string;
+  page_name: string;
+  page_status: PageStatus;
+  can_create_post: boolean;
+  can_schedule_post: boolean;
+  can_publish_now: boolean;
+  can_view_insights: boolean;
+  granted_by?: string | null;
+  updated_at?: string;
+}
+
+export interface AuditLogDto {
+  id: string;
+  user_id: string | null;
+  page_id: string | null;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}

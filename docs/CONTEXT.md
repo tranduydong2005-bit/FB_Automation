@@ -19,7 +19,16 @@ Hệ thống quản lý nhiều Facebook Page của một tài khoản chính v�
 - Điểm chưa chắc về phiên bản/quyền/metric của Meta: ghi "cần đối chiếu tài liệu Meta".
 
 ## Tiến độ
-- (a) kiến trúc: xong. (b) schema: xong. (c) API spec: đang sửa. (d) khung dự án: chưa.
+- (a) kiến trúc: xong. (b) schema: xong. (c) API spec: xong. (d) khung dự án: xong.
 
 ## Việc đang chờ
-- Ghi mỗi khi chốt hoặc đổi quyết định.
+- Chờ duyệt kết quả bước (d) để sang bước (e).
+
+## Quy tắc tiết kiệm quota
+- Không đọc lại toàn bộ api_spec.md; dùng grep tìm đúng mục rồi đọc đoạn cần thiết.
+- Không đọc lại file đã đọc trong cùng phiên trừ khi file đã đổi.
+- Gom mọi sửa của một vòng vào một lượt: đọc → sửa hết → chạy test một lần → commit một lần.
+- Chỉ chạy test liên quan; chạy cả bộ một lần ở cuối.
+- Chưa có DB thật thì sửa thẳng migration 001, không thêm migration mới.
+- Báo cáo tối đa 20 dòng: file đã sửa và kết quả test.
+- Quyết định đã chốt ghi vào đây, không bàn lại.

@@ -1,0 +1,30 @@
+{
+  "name": "fb-automation",
+  "version": "0.1.0",
+  "description": "Multi-Facebook Page management and automated publishing system using official Facebook Graph API",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "worker": "node src/worker.mjs",
+    "worker:dev": "node --watch src/worker.mjs",
+    "test": "node --test --test-concurrency=1 tests/unit/*.test.mjs tests/db/*.test.mjs tests/integration/*.test.mjs",
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:db": "node --test --test-concurrency=1 tests/db/*.test.mjs",
+    "migrate:up": "node scripts/migrate.mjs up",
+    "migrate:down": "node scripts/migrate.mjs down",
+    "migrate:status": "node scripts/migrate.mjs status",
+    "seed:admin": "node scripts/seed-admin.mjs"
+  },
+  "dependencies": {
+    "express": "5.3.0",
+    "multer": "2.5.0",
+    "pg": "8.23.1",
+    "pg-boss": "12.38.2",
+    "zod": "4.6.7"
+  }
+}

@@ -1,0 +1,53 @@
+/**
+ * Điểm vào Tiến trình Worker (`src/worker.mjs`)
+ * - Chỉ Worker được phép chạy `migrate: true`, `schedule: true`, `supervise: true` cho `pg-boss@12.38.2`.
+ * - Dùng chung 1 pg.Pool (`max = config.DB_POOL_MAX_WORKER`).
+ * (Logic xử lý từng job cụ thể sẽ cài đặt ở Bước e & f)
+ */
+
+import { fileURLToPath } from 'node:url';
+import { logger } from './common/logger.mjs';
+import { loadEnvConfig } from './config/env.mjs';
+import { createDbPool } from './infra/db.mjs';
+import { createWorkerQueueAdapter } from './infra/queue.mjs';
+
+export async function startWorkerProcess(rawEnv = process.env) {
+  const config = loadEnvConfig(rawEnv);
+  const dbPool = createDbPool({
+    connectionString: config.DATABASE_URL,
+    max: config.DB_POOL_MAX_WORKER,
+    applicationName: 'fb_automation_worker',
+  });
+
+  let workerQueue;
+  try {
+    await dbPool.query('SELECT 1');
+    workerQueue = await createWorkerQueueAdapter({ pool: dbPool });
+  } catch (err) {
+    logger.error('Worker startup failed', { error: err?.message });
+    await dbPool.end().catch(() => {});
+    throw err;
+  }
+
+  logger.info('Worker started and pg-boss schema/queues initialized', {
+    node_env: config.NODE_ENV,
+    dry_run: config.DRY_RUN,
+  });
+
+  async function shutdown() {
+    await workerQueue.stop().catch(() => {});
+    await dbPool.end().catch(() => {});
+  }
+
+  return { config, dbPool, workerQueue, shutdown };
+}
+
+const isMain =
+  process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+
+if (isMain) {
+  startWorkerProcess().catch((err) => {
+    logger.error('Fatal Worker startup error', { error: err?.message });
+    process.exit(1);
+  });
+}

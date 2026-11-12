@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Ban,
   CalendarClock,
+  CheckCircle2,
   Eye,
   Layers,
   Pencil,
@@ -139,6 +140,16 @@ export function PostsSection({
   const [schedStaggerSec, setSchedStaggerSec] = useState(0);
   const [schedJitterSec, setSchedJitterSec] = useState(0);
 
+  // Bulk selection & delete (cho bài draft / cancelled)
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedPostIds, setSelectedPostIds] = useState<string[]>([]);
+  const [confirmBulkDeletePosts, setConfirmBulkDeletePosts] = useState<PostDto[] | null>(null);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkDeleteProgress, setBulkDeleteProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+
   useEffect(() => {
     if (fixedPageId) {
       setPageFilter(fixedPageId);
@@ -211,6 +222,11 @@ export function PostsSection({
     if (!typeFilter) return posts;
     return posts.filter((p) => p.post_type === typeFilter);
   }, [posts, typeFilter]);
+
+  const deletableVisiblePosts = useMemo(
+    () => visiblePosts.filter((p) => p.status === 'draft' || p.status === 'cancelled'),
+    [visiblePosts]
+  );
 
   const openCreateModal = useCallback(
     async (prefill?: { message?: string; title?: string }) => {
@@ -538,6 +554,76 @@ export function PostsSection({
     }
   }
 
+  function togglePostSelection(postId: string) {
+    setSelectedPostIds((prev) =>
+      prev.includes(postId) ? prev.filter((id) => id !== postId) : [...prev, postId]
+    );
+  }
+
+  function toggleSelectAllDeletablePosts() {
+    const allIds = deletableVisiblePosts.map((p) => p.id);
+    if (allIds.length > 0 && allIds.every((id) => selectedPostIds.includes(id))) {
+      setSelectedPostIds([]);
+    } else {
+      setSelectedPostIds(allIds);
+    }
+  }
+
+  async function handleConfirmBulkDeletePosts() {
+    if (!confirmBulkDeletePosts || confirmBulkDeletePosts.length === 0) return;
+    const targets = confirmBulkDeletePosts;
+    setBulkDeleting(true);
+    setBulkDeleteProgress({ done: 0, total: targets.length });
+    setErrorMsg(null);
+    setFeedback(null);
+
+    const succeededIds: string[] = [];
+    const failures: Array<{ label: string; error: string }> = [];
+
+    for (let idx = 0; idx < targets.length; idx += 1) {
+      const p = targets[idx];
+      try {
+        await postsApi.remove(p.id);
+        succeededIds.push(p.id);
+      } catch (err) {
+        failures.push({
+          label: p.title || p.base_message.slice(0, 30) || p.id,
+          error: formatApiError(err, 'Không thể xóa bài viết'),
+        });
+      }
+      setBulkDeleteProgress({ done: idx + 1, total: targets.length });
+    }
+
+    if (succeededIds.length > 0) {
+      const deletedSet = new Set(succeededIds);
+      setPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
+      setSelectedPostIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      if (viewingPost && deletedSet.has(viewingPost.id)) {
+        setViewingPost(null);
+      }
+    }
+
+    setConfirmBulkDeletePosts(null);
+    setBulkDeleting(false);
+    setBulkDeleteProgress(null);
+
+    if (failures.length === 0) {
+      setSelectMode(false);
+      setSelectedPostIds([]);
+      setFeedback(`Đã xóa thành công ${succeededIds.length} bài viết.`);
+    } else {
+      if (succeededIds.length > 0) {
+        setFeedback(`Đã xóa ${succeededIds.length}/${targets.length} bài viết.`);
+      }
+      setErrorMsg(
+        `${failures.length}/${targets.length} bài không xóa được: ${failures
+          .slice(0, 3)
+          .map((f) => `${f.label} (${f.error})`)
+          .join('; ')}${failures.length > 3 ? '...' : ''}`
+      );
+    }
+  }
+
   return (
     <div className="space-y-4">
       {showHeader ? (
@@ -670,12 +756,83 @@ export function PostsSection({
         <span className="ml-auto text-slate-500">Đang hiển thị {visiblePosts.length} bài</span>
       </div>
 
+      {/* Bulk Select Toolbar (draft / cancelled) */}
+      {deletableVisiblePosts.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectMode((prev) => !prev);
+                setSelectedPostIds([]);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium transition-colors ${
+                selectMode
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {selectMode ? 'Thoát chọn' : 'Chọn bài'}
+            </button>
+
+            {selectMode && (
+              <>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={
+                      deletableVisiblePosts.length > 0 &&
+                      deletableVisiblePosts.every((p) => selectedPostIds.includes(p.id))
+                    }
+                    onChange={toggleSelectAllDeletablePosts}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                  />
+                  <span>Chọn tất cả bài xóa được ({deletableVisiblePosts.length})</span>
+                </label>
+                <span className="text-slate-500">
+                  Đã chọn <strong className="text-slate-800">{selectedPostIds.length}</strong> bài
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectMode && selectedPostIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const selectedSet = new Set(selectedPostIds);
+                  setConfirmBulkDeletePosts(
+                    deletableVisiblePosts.filter((p) => selectedSet.has(p.id))
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-700"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Xóa đã chọn ({selectedPostIds.length})
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setConfirmBulkDeletePosts(deletableVisiblePosts)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-100"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Xóa tất cả nháp/đã hủy ({deletableVisiblePosts.length})
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Posts Table */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
             <thead className="bg-slate-50 font-semibold text-slate-600">
               <tr>
+                {selectMode && <th className="w-10 px-3 py-3 text-center">Chọn</th>}
                 <th className="px-4 py-3">Tiêu đề / Nội dung</th>
                 <th className="px-4 py-3">Loại</th>
                 <th className="px-4 py-3">Trạng thái</th>
@@ -687,13 +844,13 @@ export function PostsSection({
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={selectMode ? 7 : 6} className="px-4 py-8 text-center text-slate-500">
                     Đang tải danh sách bài viết...
                   </td>
                 </tr>
               ) : visiblePosts.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={selectMode ? 7 : 6} className="px-4 py-8 text-center text-slate-500">
                     Chưa có bài viết nào phù hợp bộ lọc.
                   </td>
                 </tr>
@@ -711,6 +868,22 @@ export function PostsSection({
 
                   return (
                     <tr key={post.id} className="hover:bg-slate-50/70">
+                      {selectMode && (
+                        <td className="px-3 py-3 text-center">
+                          <input
+                            type="checkbox"
+                            disabled={!canHardDelete}
+                            checked={canHardDelete && selectedPostIds.includes(post.id)}
+                            title={
+                              canHardDelete
+                                ? 'Chọn để xóa'
+                                : 'Chỉ xóa cứng được bài ở trạng thái draft hoặc cancelled'
+                            }
+                            onChange={() => togglePostSelection(post.id)}
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600 disabled:cursor-not-allowed disabled:opacity-35"
+                          />
+                        </td>
+                      )}
                       <td className="px-4 py-3">
                         <div className="max-w-sm">
                           <div className="truncate font-semibold text-slate-900">
@@ -1398,6 +1571,76 @@ export function PostsSection({
           onClose={() => setInsightsTargetId(null)}
           onSyncQueued={(msg) => setFeedback(msg)}
         />
+      )}
+
+      {confirmBulkDeletePosts && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Trash2 className="h-4 w-4 text-rose-600" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Xác nhận xóa {confirmBulkDeletePosts.length} bài viết
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => setConfirmBulkDeletePosts(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-700">
+              <p>
+                Bạn sắp xóa vĩnh viễn{' '}
+                <strong className="text-slate-900">{confirmBulkDeletePosts.length}</strong> bài viết
+                ở trạng thái <span className="font-mono">draft/cancelled</span>:
+              </p>
+              <ul className="max-h-32 space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-600">
+                {confirmBulkDeletePosts.slice(0, 6).map((p) => (
+                  <li key={p.id} className="truncate">
+                    • {p.title || p.base_message.slice(0, 45) || p.id}
+                  </li>
+                ))}
+                {confirmBulkDeletePosts.length > 6 && (
+                  <li className="text-slate-400">
+                    ...và {confirmBulkDeletePosts.length - 6} bài viết khác
+                  </li>
+                )}
+              </ul>
+              {bulkDeleting && bulkDeleteProgress && (
+                <p className="font-medium text-indigo-700">
+                  Đang xóa: {bulkDeleteProgress.done}/{bulkDeleteProgress.total} bài...
+                </p>
+              )}
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => setConfirmBulkDeletePosts(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => void handleConfirmBulkDeletePosts()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {bulkDeleting
+                  ? 'Đang xóa...'
+                  : `Xóa ${confirmBulkDeletePosts.length} bài viết`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

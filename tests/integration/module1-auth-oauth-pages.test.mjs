@@ -884,6 +884,22 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
             { status: 200 }
           );
         }
+        if (init?.method === 'DELETE' && u.pathname.endsWith('/999888777_111')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: '(#200) The post was not created by the app',
+                type: 'OAuthException',
+                code: 200,
+                fbtrace_id: 'TRACE_NOT_APP_POST',
+              },
+            }),
+            { status: 403 }
+          );
+        }
+        if (init?.method === 'DELETE' && u.pathname.endsWith('/111222333_444555')) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
         return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 500 });
       },
     });
@@ -952,6 +968,99 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
         next_cursor: null,
       });
       assert.equal(new URL(liveGraphCalls[1].url).searchParams.get('after'), 'fb_posts_cur_2');
+
+      // 3k. DELETE /api/v1/pages/:pageId/facebook-posts/:fbPostId: RBAC, validation, DRY_RUN & LIVE (mock DELETE)
+      const subDelFbRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/facebook-posts/123456_789`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${subToken}` },
+      });
+      assert.equal(subDelFbRes.status, 403);
+
+      const badIdDelFbRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/facebook-posts/not-a-fb-id`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${admin1Token}` },
+      });
+      assert.equal(badIdDelFbRes.status, 400);
+      assert.equal((await badIdDelFbRes.json()).error.code, 'VALIDATION_ERROR');
+
+      const dryRunDelFbRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/facebook-posts/123456_789`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${admin1Token}` },
+      });
+      assert.equal(dryRunDelFbRes.status, 200);
+      const dryRunDelFbBody = await dryRunDelFbRes.json();
+      assert.equal(dryRunDelFbBody.dry_run, true);
+      assert.deepEqual(dryRunDelFbBody.data, {
+        deleted: true,
+        fb_post_id: '123456_789',
+        simulated_dry_run: true,
+        updated_targets_count: 0,
+      });
+
+      // LIVE: bài cũ không phải do App tạo -> Meta từ chối -> 409 FB_POST_DELETE_NOT_ALLOWED
+      const rejectedDelRes = await fetch(
+        `${liveBaseUrl}/api/v1/pages/${page1Id}/facebook-posts/999888777_111`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${admin1Token}` },
+        }
+      );
+      assert.equal(rejectedDelRes.status, 409);
+      const rejectedDelBody = await rejectedDelRes.json();
+      assert.equal(rejectedDelBody.error.code, 'FB_POST_DELETE_NOT_ALLOWED');
+
+      // Seed 1 post_targets real khớp fb_post_id='111222333_444555' để kiểm tra đồng bộ & audit log
+      const delPostRes = await pool.query(
+        `INSERT INTO posts (author_id, post_type, base_message)
+         VALUES ($1, 'text', $2)
+         RETURNING id`,
+        [admin1Id, `Quota test post delete sync ${testPrefix}`]
+      );
+      const delTargetCh = crypto.createHash('sha256').update(`del_sync_${testPrefix}`).digest('hex');
+      const delTargetRes = await pool.query(
+        `INSERT INTO post_targets (
+           post_id, page_id, rendered_message, content_hash, status, is_dry_run, idempotency_key, fb_post_id, published_at
+         ) VALUES ($1, $2, 'msg', $3, 'published', FALSE, $4, '111222333_444555', NOW())
+         RETURNING id`,
+        [delPostRes.rows[0].id, page1Id, delTargetCh, `${testPrefix}:del_sync_t1`]
+      );
+      const delTargetId = delTargetRes.rows[0].id;
+
+      // LIVE: xóa thành công -> gọi DELETE /{fbPostId}, cập nhật reconcile_status/note & ghi audit_logs
+      const okDelRes = await fetch(
+        `${liveBaseUrl}/api/v1/pages/${page1Id}/facebook-posts/111222333_444555`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${admin1Token}` },
+        }
+      );
+      assert.equal(okDelRes.status, 200);
+      const okDelBody = await okDelRes.json();
+      assert.deepEqual(okDelBody.data, {
+        deleted: true,
+        fb_post_id: '111222333_444555',
+        simulated_dry_run: false,
+        updated_targets_count: 1,
+      });
+
+      const updatedTargetRow = (
+        await pool.query(
+          `SELECT reconcile_status, reconcile_note, reconciled_at FROM post_targets WHERE id = $1`,
+          [delTargetId]
+        )
+      ).rows[0];
+      assert.equal(updatedTargetRow.reconcile_status, 'drift_detected');
+      assert.equal(updatedTargetRow.reconcile_note, 'Đã xóa trên Facebook bởi Admin');
+      assert.ok(updatedTargetRow.reconciled_at);
+
+      const delAuditRes = await pool.query(
+        `SELECT action, entity_type, entity_id, metadata
+         FROM audit_logs
+         WHERE page_id = $1 AND action = 'PAGE_FACEBOOK_POST_DELETED' AND entity_id = '111222333_444555'`,
+        [page1Id]
+      );
+      assert.equal(delAuditRes.rowCount, 1);
+      assert.equal(delAuditRes.rows[0].metadata.dry_run, false);
     } finally {
       await new Promise((resolve) => liveServer.close(resolve));
     }

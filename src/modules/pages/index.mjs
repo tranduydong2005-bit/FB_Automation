@@ -17,6 +17,7 @@ import {
 import { createDbSessionResolver } from '../auth/index.mjs';
 import { createGraphClient } from '../../infra/graph-client.mjs';
 import {
+  deletePageFacebookPostForAdmin,
   getPageDetailsForUser,
   listPageFacebookPostsForUser,
   listPagesForUser,
@@ -114,6 +115,9 @@ export const UpdatePageConfigBodySchema = z
   });
 
 const UuidParamSchema = z.string().uuid('pageId phải là UUID hợp lệ');
+const FbPostIdParamSchema = z
+  .string()
+  .regex(/^[0-9]+(_[0-9]+)?$/, 'fbPostId phải đúng định dạng ID bài viết Facebook (ví dụ: 123456_789)');
 
 export const ResumePageBodySchema = z
   .object({
@@ -220,6 +224,37 @@ export function createPagesRouter({
       return next(err);
     }
   });
+
+  // DELETE /api/v1/pages/:pageId/facebook-posts/:fbPostId (chỉ admin)
+  router.delete(
+    '/:pageId/facebook-posts/:fbPostId',
+    requireAuth,
+    requireCsrfAndOrigin,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+        const fbPostId = parseWithSchema(FbPostIdParamSchema, req.params.fbPostId);
+        const data = await deletePageFacebookPostForAdmin({
+          dbPool,
+          config,
+          graphClient: resolvedGraphClient,
+          req,
+          pageId,
+          fbPostId,
+        });
+        return res.status(200).json(
+          buildSuccessBody({
+            dryRun: req.effectiveDryRun,
+            requestId: req.requestId,
+            data,
+          })
+        );
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
 
   // M1.11: PATCH /api/v1/pages/:pageId/config
   router.patch(

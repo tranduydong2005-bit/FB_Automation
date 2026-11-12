@@ -9,6 +9,7 @@ import { writeAuditLog, extractClientIp, extractSafeUserAgent } from '../../comm
 import { decryptToken } from '../../common/crypto.mjs';
 import { AppError } from '../../common/errors.mjs';
 import { withTransaction } from '../../infra/db.mjs';
+import { GraphApiError } from '../../infra/graph-client.mjs';
 import { reconcileTargetsForPage } from '../posts/worker.mjs';
 
 /**
@@ -841,5 +842,179 @@ export async function listPageFacebookPostsForUser({
       next_cursor: paging.next_cursor ?? null,
     },
     simulated_dry_run: false,
+  };
+}
+
+/**
+ * Xóa 1 bài viết trên Facebook (`DELETE /api/v1/pages/:pageId/facebook-posts/:fbPostId`, chỉ admin).
+ * - Khi `config.DRY_RUN === true`: không gọi mạng ra Facebook, ghi audit log mô phỏng và trả về `simulated_dry_run: true`.
+ * - Khi `config.DRY_RUN === false`: gọi `graphClient.deleteNode`, bắt `GraphApiError` (ví dụ bài cũ không phải do App tạo)
+ *   để trả lỗi rõ ràng; khi xóa thành công thì đồng bộ `post_targets` khớp `(page_id, fb_post_id)` (`reconcile_status = 'drift_detected'`)
+ *   và ghi `audit_logs` (`PAGE_FACEBOOK_POST_DELETED`).
+ */
+export async function deletePageFacebookPostForAdmin({
+  dbPool,
+  config,
+  graphClient,
+  req,
+  pageId,
+  fbPostId,
+}) {
+  const ip = extractClientIp(req);
+  const userAgent = extractSafeUserAgent(req);
+
+  const pageRes = await dbPool.query(
+    `SELECT
+       id,
+       fb_page_id,
+       page_name,
+       status,
+       token_status,
+       encrypted_page_token,
+       encryption_key_id,
+       encryption_iv,
+       encryption_auth_tag
+     FROM fb_pages
+     WHERE id = $1
+     LIMIT 1`,
+    [pageId]
+  );
+
+  const page = pageRes.rows[0];
+  if (!page) {
+    throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page yêu cầu');
+  }
+
+  if (config.DRY_RUN) {
+    await writeAuditLog(dbPool, {
+      userId: req.user.id,
+      pageId,
+      action: 'PAGE_FACEBOOK_POST_DELETED',
+      entityType: 'fb_post',
+      entityId: fbPostId,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        fb_page_id: page.fb_page_id,
+        fb_post_id: fbPostId,
+        updated_target_ids: [],
+        dry_run: true,
+      },
+    });
+
+    return {
+      deleted: true,
+      fb_post_id: fbPostId,
+      simulated_dry_run: true,
+      updated_targets_count: 0,
+    };
+  }
+
+  if (page.status === 'revoked' || page.token_status === 'revoked') {
+    throw new AppError(409, 'PAGE_REVOKED', 'Page đã bị thu hồi quyền trên Facebook');
+  }
+  if (
+    page.status === 'reauth_required' ||
+    page.token_status === 'reauth_required' ||
+    !page.encrypted_page_token
+  ) {
+    throw new AppError(409, 'PAGE_REAUTH_REQUIRED', 'Page cần xác thực lại token OAuth');
+  }
+
+  const pageAccessToken = decryptToken(
+    {
+      ciphertext: page.encrypted_page_token,
+      keyId: page.encryption_key_id,
+      iv: page.encryption_iv,
+      authTag: page.encryption_auth_tag,
+    },
+    config.ENCRYPTION_KEYS_JSON
+  );
+
+  try {
+    await graphClient.deleteNode({
+      nodeId: fbPostId,
+      pageAccessToken,
+    });
+  } catch (err) {
+    if (err instanceof GraphApiError) {
+      const fbCode =
+        err.fbCode !== null && err.fbCode !== undefined ? Number(err.fbCode) : null;
+      const isPermissionOrNotOwned =
+        fbCode === 200 ||
+        fbCode === 10 ||
+        err.httpStatus === 403 ||
+        /app|permission|owner|created/i.test(String(err.message || ''));
+
+      if (isPermissionOrNotOwned) {
+        throw new AppError(
+          409,
+          'FB_POST_DELETE_NOT_ALLOWED',
+          `Meta từ chối xóa bài viết ${fbPostId} (thường do bài viết không phải do ứng dụng này tạo hoặc thiếu quyền xóa trên Facebook). Vui lòng mở trực tiếp bài viết trên Facebook để xóa thủ công. (${err.errorUserMsg || err.message})`,
+          {
+            fb_post_id: fbPostId,
+            fb_code: err.fbCode,
+            fb_subcode: err.fbSubcode,
+            fbtrace_id: err.fbtraceId,
+          }
+        );
+      }
+
+      throw new AppError(
+        err.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500 ? 400 : 502,
+        'FB_POST_DELETE_FAILED',
+        `Không xóa được bài viết ${fbPostId} trên Facebook: ${err.errorUserMsg || err.message}`,
+        {
+          fb_post_id: fbPostId,
+          fb_code: err.fbCode,
+          fb_subcode: err.fbSubcode,
+          fbtrace_id: err.fbtraceId,
+        }
+      );
+    }
+    throw err;
+  }
+
+  const updatedTargetIds = await withTransaction(dbPool, async (client) => {
+    const updRes = await client.query(
+      `UPDATE post_targets
+       SET reconcile_status = 'drift_detected',
+           reconcile_note = 'Đã xóa trên Facebook bởi Admin',
+           reconciled_at = NOW(),
+           needs_reconcile = FALSE,
+           updated_at = NOW()
+       WHERE page_id = $1
+         AND fb_post_id = $2
+         AND is_dry_run = FALSE
+       RETURNING id`,
+      [pageId, fbPostId]
+    );
+
+    const targetIds = updRes.rows.map((r) => r.id);
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      pageId,
+      action: 'PAGE_FACEBOOK_POST_DELETED',
+      entityType: 'fb_post',
+      entityId: fbPostId,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        fb_page_id: page.fb_page_id,
+        fb_post_id: fbPostId,
+        updated_target_ids: targetIds,
+        dry_run: false,
+      },
+    });
+
+    return targetIds;
+  });
+
+  return {
+    deleted: true,
+    fb_post_id: fbPostId,
+    simulated_dry_run: false,
+    updated_targets_count: updatedTargetIds.length,
   };
 }

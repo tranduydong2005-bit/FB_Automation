@@ -392,6 +392,21 @@ export const pagesApi = {
       { method: 'GET' }
     );
   },
+
+  deleteFacebookPost(pageId: string, fbPostId: string) {
+    return apiFetch<{
+      deleted: boolean;
+      fb_post_id: string;
+      simulated_dry_run: boolean;
+      updated_targets_count: number;
+    }>(
+      `/api/v1/pages/${encodeURIComponent(pageId)}/facebook-posts/${encodeURIComponent(fbPostId)}`,
+      {
+        method: 'DELETE',
+        idempotencyKey: true,
+      }
+    );
+  },
 };
 
 export interface PageGroupPayload {

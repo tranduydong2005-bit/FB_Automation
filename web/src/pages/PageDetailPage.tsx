@@ -19,6 +19,7 @@ import {
   RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
+  Trash2,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -100,6 +101,10 @@ export function PageDetailPage() {
   const [loadingFbPosts, setLoadingFbPosts] = useState(false);
   const [loadingMoreFbPosts, setLoadingMoreFbPosts] = useState(false);
   const [fbPostsError, setFbPostsError] = useState<string | null>(null);
+  const [fbPostsFeedback, setFbPostsFeedback] = useState<string | null>(null);
+  const [confirmDeleteFbPost, setConfirmDeleteFbPost] = useState<FacebookPagePostDto | null>(null);
+  const [deletingFbPostId, setDeletingFbPostId] = useState<string | null>(null);
+  const [failedDeleteFbPost, setFailedDeleteFbPost] = useState<FacebookPagePostDto | null>(null);
 
   // Tab 2 — Insights state
   const [fromLocal, setFromLocal] = useState('');
@@ -220,6 +225,8 @@ export function PageDetailPage() {
       if (isMore) setLoadingMoreFbPosts(true);
       else setLoadingFbPosts(true);
       setFbPostsError(null);
+      setFailedDeleteFbPost(null);
+      if (!isMore) setFbPostsFeedback(null);
 
       try {
         const res = await pagesApi.listFacebookPosts(pageId, {
@@ -252,6 +259,39 @@ export function PageDetailPage() {
       message: post.message || '',
     });
     setActiveTab('posts');
+  }
+
+  async function handleConfirmDeleteFbPost() {
+    if (!page || !isAdmin || !confirmDeleteFbPost) return;
+    const targetPost = confirmDeleteFbPost;
+    setDeletingFbPostId(targetPost.id);
+    setFbPostsError(null);
+    setFbPostsFeedback(null);
+    setFailedDeleteFbPost(null);
+
+    try {
+      const res = await pagesApi.deleteFacebookPost(page.id, targetPost.id);
+      setFbPosts((prev) => prev.filter((item) => item.id !== targetPost.id));
+      setConfirmDeleteFbPost(null);
+      setPostsRefreshSignal((n) => n + 1);
+      setFbPostsFeedback(
+        res.data.simulated_dry_run
+          ? `[DRY_RUN] Đã mô phỏng xóa bài viết ${targetPost.id} (không gọi Facebook).`
+          : `Đã xóa bài viết ${targetPost.id} trên Facebook${
+              res.data.updated_targets_count > 0
+                ? ` và đánh dấu đối soát cho ${res.data.updated_targets_count} target nội bộ.`
+                : '.'
+            }`
+      );
+    } catch (err) {
+      setConfirmDeleteFbPost(null);
+      setFailedDeleteFbPost(targetPost);
+      setFbPostsError(
+        `${formatApiError(err, 'Không xóa được bài viết trên Facebook')} — Gợi ý: nếu bài viết này không phải do App tạo hoặc thiếu quyền xóa, hãy bấm "Mở trên Facebook" để xóa thủ công.`
+      );
+    } finally {
+      setDeletingFbPostId(null);
+    }
   }
 
   async function handleResumePage() {
@@ -643,8 +683,27 @@ export function PageDetailPage() {
           )}
 
           {fbPostsError && (
-            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-              {fbPostsError}
+            <div className="space-y-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+              <p>{fbPostsError}</p>
+              {failedDeleteFbPost?.permalink_url && (
+                <div>
+                  <a
+                    href={failedDeleteFbPost.permalink_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-800 hover:bg-rose-100"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Mở bài {failedDeleteFbPost.id} trên Facebook để xóa tay
+                  </a>
+                </div>
+              )}
+            </div>
+          )}
+
+          {fbPostsFeedback && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+              {fbPostsFeedback}
             </div>
           )}
 
@@ -723,6 +782,18 @@ export function PageDetailPage() {
                         >
                           <CopyPlus className="h-3.5 w-3.5" />
                           Dùng lại nội dung
+                        </button>
+                      )}
+
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={deletingFbPostId === fbPost.id}
+                          onClick={() => setConfirmDeleteFbPost(fbPost)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {deletingFbPostId === fbPost.id ? 'Đang xóa...' : 'Xóa trên Facebook'}
                         </button>
                       )}
                     </div>
@@ -1228,6 +1299,68 @@ export function PageDetailPage() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal xác nhận xóa bài viết trên Facebook (Admin only) */}
+      {confirmDeleteFbPost && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Trash2 className="h-4 w-4 text-rose-600" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Xác nhận xóa bài trên Facebook
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={deletingFbPostId !== null}
+                onClick={() => setConfirmDeleteFbPost(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-700">
+              <p>
+                Bạn có chắc chắn muốn xóa bài viết{' '}
+                <span className="font-mono font-semibold text-slate-900">
+                  {confirmDeleteFbPost.id}
+                </span>{' '}
+                trên Facebook?
+              </p>
+              {confirmDeleteFbPost.message && (
+                <div className="max-h-28 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-slate-600">
+                  {confirmDeleteFbPost.message}
+                </div>
+              )}
+              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900">
+                Lưu ý: Thao tác này không thể hoàn tác trên Facebook. Meta chỉ cho phép API xóa các bài viết do chính ứng dụng này đăng; bài cũ đăng trực tiếp trên Facebook sẽ bị từ chối và cần mở trực tiếp trên Facebook để xóa tay.
+              </p>
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingFbPostId !== null}
+                onClick={() => setConfirmDeleteFbPost(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingFbPostId !== null}
+                onClick={() => void handleConfirmDeleteFbPost()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingFbPostId ? 'Đang xóa...' : 'Xóa bài viết'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

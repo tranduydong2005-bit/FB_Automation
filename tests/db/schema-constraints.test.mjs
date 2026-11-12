@@ -1,12 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { runMigrations } from '../../scripts/migrate.mjs';
+import {
+  runMigrations,
+  assertTestDatabaseAllowed,
+  sanitizeDbError,
+  PINNED_PG_VERSION,
+} from '../../scripts/migrate.mjs';
 
-const DB_NAME = process.env.PGDATABASE || 'fb_automation';
+const DB_NAME = process.env.PGDATABASE_TEST || 'fb_automation_test';
+
+// Chốt chặn bắt buộc: Bộ test chỉ được chạy trên DB kết thúc bằng `_test` và không phải NODE_ENV=production
+assertTestDatabaseAllowed(DB_NAME, process.env.NODE_ENV);
 
 /**
- * Helper chạy SQL trên PostgreSQL với ON_ERROR_STOP=1 và trả về JSON rows.
+ * Helper chạy SQL trên PostgreSQL test DB với ON_ERROR_STOP=1 và trả về JSON rows.
  */
 function queryJson(sql) {
   const wrapped = `SELECT COALESCE(json_agg(t), '[]'::json) FROM (${sql.replace(/;\s*$/, '')}) t;`;
@@ -19,8 +27,7 @@ function queryJson(sql) {
 }
 
 /**
- * Helper chạy khối lệnh SQL trong một transaction thử nghiệm (mặc định ROLLBACK ở cuối
- * để không làm bẩn database sau khi test).
+ * Helper chạy khối lệnh SQL trong một transaction thử nghiệm.
  */
 function execSqlBlock(sql) {
   return execFileSync(
@@ -30,7 +37,29 @@ function execSqlBlock(sql) {
   );
 }
 
-test('Migration runner: chạy down -> up cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+test('Bảo vệ an toàn: Từ chối chạy down/test nếu tên DB không kết thúc bằng _test hoặc NODE_ENV=production, và che mật khẩu/DATABASE_URL', async () => {
+  assert.equal(PINNED_PG_VERSION, '8.23.1');
+
+  await assert.rejects(
+    () => runMigrations('down', { database: 'fb_automation' }),
+    /chỉ được phép chạy trên database có tên kết thúc bằng "_test"/
+  );
+
+  await assert.rejects(
+    () => runMigrations('down', { database: 'fb_automation_test', nodeEnv: 'production' }),
+    /Không được phép chạy rollback \(down\) hoặc chạy test khi NODE_ENV=production/
+  );
+
+  const sanitized = sanitizeDbError(
+    'Connection failed to postgresql://admin:my_super_secret_pw@127.0.0.1:5432/fb_automation with password=my_super_secret_pw'
+  );
+  assert.equal(sanitized.includes('my_super_secret_pw'), false, 'Không được lộ mật khẩu trong lỗi');
+  assert.match(sanitized, /\[REDACTED_DATABASE_URL\]/);
+  assert.match(sanitized, /password=\[REDACTED\]/);
+});
+
+test('Migration runner: chạy up -> down -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+  await runMigrations('up', { database: DB_NAME });
   await runMigrations('down', { database: DB_NAME });
   const afterDown = await runMigrations('status', { database: DB_NAME });
   assert.equal(afterDown[0].status, 'pending');
@@ -63,7 +92,6 @@ test('Mục 1 & 4: Partial indexes loại trừ dòng dry-run (is_dry_run = FALS
     );
   }
 
-  // Kiểm tra thực tế truy vấn chống trùng content_hash và đếm bài đăng trong ngày không bị ảnh hưởng bởi dòng dry-run
   const out = execFileSync(
     'psql',
     ['-d', DB_NAME, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1'],
@@ -91,7 +119,6 @@ VALUES
   ('00000000-0000-0000-0000-000000000101', '00000000-0000-0000-0000-000000000001', 'text', 'Bai test 1', 'completed'),
   ('00000000-0000-0000-0000-000000000102', '00000000-0000-0000-0000-000000000001', 'text', 'Bai test 2', 'completed');
 
--- Dòng 1: Bản ghi chạy thử (is_dry_run = TRUE, status = 'published', fb_post_id = NULL)
 INSERT INTO post_targets (
   post_id, page_id, rendered_message, content_hash, status, idempotency_key, is_dry_run, fb_post_id, published_at
 ) VALUES (
@@ -106,7 +133,6 @@ INSERT INTO post_targets (
   NOW()
 );
 
--- Dòng 2: Bản ghi đăng thật (is_dry_run = FALSE, status = 'published', có fb_post_id)
 INSERT INTO post_targets (
   post_id, page_id, rendered_message, content_hash, status, idempotency_key, is_dry_run, fb_post_id, published_at
 ) VALUES (
@@ -222,7 +248,6 @@ VALUES (
 );
 `;
 
-  // 2a. Thử xóa fb_connected_accounts -> phải bị chặn bởi RESTRICT từ fb_pages
   assert.throws(
     () =>
       execSqlBlock(`
@@ -234,7 +259,6 @@ COMMIT;
     /violates foreign key constraint "fb_pages_connected_account_id_fkey"/
   );
 
-  // 2b. Thử xóa fb_pages -> phải bị chặn bởi RESTRICT từ post_targets
   assert.throws(
     () =>
       execSqlBlock(`
@@ -246,7 +270,6 @@ COMMIT;
     /violates foreign key constraint "post_targets_page_id_fkey"/
   );
 
-  // 2c. Thử xóa post_targets -> phải bị chặn bởi RESTRICT từ post_insights_history
   assert.throws(
     () =>
       execSqlBlock(`
@@ -258,7 +281,6 @@ COMMIT;
     /violates foreign key constraint "post_insights_history_post_target_id_fkey"/
   );
 
-  // 2d. Ngắt kết nối bằng cách đổi trạng thái (revoked) -> thành công và bảo toàn lịch sử
   assert.doesNotThrow(() =>
     execSqlBlock(`
 BEGIN;
@@ -292,7 +314,6 @@ INSERT INTO posts (id, author_id, post_type, base_message, status)
 VALUES ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000001', 'text', 'Hello', 'processing');
 `;
 
-  // 3a. Bài published thật (is_dry_run = FALSE) nhưng thiếu fb_post_id (NULL) -> BỊ CHẶN
   assert.throws(
     () =>
       execSqlBlock(`
@@ -315,7 +336,6 @@ COMMIT;
     /violates check constraint "chk_post_targets_fb_post_id_dry_run"/
   );
 
-  // 3b. Bài published thật (is_dry_run = FALSE) nhưng fb_post_id là chuỗi khoảng trắng rỗng -> BỊ CHẶN
   assert.throws(
     () =>
       execSqlBlock(`
@@ -338,7 +358,6 @@ COMMIT;
     /violates check constraint "chk_post_targets_fb_post_id_dry_run"/
   );
 
-  // 3c. Bài dry-run (is_dry_run = TRUE) nhưng lại có fb_post_id khác NULL -> BỊ CHẶN
   assert.throws(
     () =>
       execSqlBlock(`
@@ -361,9 +380,6 @@ COMMIT;
     /violates check constraint "chk_post_targets_fb_post_id_dry_run"/
   );
 
-  // 3d. Trường hợp hợp lệ:
-  // - Bài dry-run (is_dry_run = TRUE, status = 'published', fb_post_id = NULL)
-  // - Bài đăng thật đang chờ ('scheduled', is_dry_run = FALSE, fb_post_id = NULL) rồi UPDATE sang 'published' kèm fb_post_id
   assert.doesNotThrow(() =>
     execSqlBlock(`
 BEGIN;

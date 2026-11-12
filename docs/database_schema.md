@@ -1,6 +1,6 @@
 # [Bước b] Thiết kế Schema Database (PostgreSQL Migration) & Giải thích
 
-Tài liệu này mô tả chi tiết schema cơ sở dữ liệu PostgreSQL (đã kiểm thử thực tế trên PostgreSQL 17 tại database `fb_automation`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và đã cập nhật đầy đủ theo review kỹ thuật.
+Tài liệu này mô tả chi tiết schema cơ sở dữ liệu PostgreSQL (đã kiểm thử thực tế trên PostgreSQL 17), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và đã cập nhật đầy đủ theo review kỹ thuật.
 
 Các file thuộc Bước (b):
 - Up migration: [001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)
@@ -10,13 +10,23 @@ Các file thuộc Bước (b):
 
 ---
 
-## 1. Công cụ Migration & Theo dõi Phiên bản (`schema_migrations`)
+## 1. Công cụ Migration, Bảo vệ Database Test & Ghim phiên bản `pg`
 
 - **Lựa chọn & Lý do:** Sử dụng **SQL-first Migration Runner** ([scripts/migrate.mjs](file:///Users/wter/Downloads/FB_Automation/scripts/migrate.mjs)) kết hợp bảng `schema_migrations`:
   - Giữ nguyên file `.sql` thuần cho phép tận dụng toàn bộ tính năng đặc thù của PostgreSQL (partial index nhiều điều kiện, `CHECK` phức tạp, trigger `plpgsql`) mà không bị giới hạn bởi DSL của ORM/query builder.
   - Công cụ **tự động bọc `BEGIN ... COMMIT`** quanh từng file migration kèm khóa `SELECT pg_advisory_xact_lock(...)` chống chạy trùng, nên trong file `.sql` không cần (và bị chặn nếu có) `BEGIN`/`COMMIT` thủ công.
   - Lưu `checksum` (SHA-256) của nội dung file `.sql` vào bảng `schema_migrations (version, name, checksum, applied_at, execution_time_ms)` để phát hiện ngay nếu file migration đã chạy bị sửa đổi ngoài ý muốn.
   - Không dùng `pgcrypto` vì PostgreSQL 13+ đã tích hợp sẵn `gen_random_uuid()` ở core và việc mã hóa `AES-256-GCM` / băm `SHA-256` thực hiện ở tầng Node.js (`node:crypto`).
+- **Ghim phiên bản chính xác driver PostgreSQL:** Ghim cứng **`pg@8.23.1`** (`PINNED_PG_VERSION = '8.23.1'`, không dùng `^` hay `~`).
+- **Bảo mật thông tin kết nối:** Runner tích hợp hàm `sanitizeDbError()` tự động che toàn bộ `DATABASE_URL`, chuỗi URI `postgresql://...` và mọi tham số `password`/`secret`/`token` trước khi in hoặc trả lỗi; tuyệt đối không bao giờ in/log `DATABASE_URL` hay mật khẩu.
+- **Chốt chặn bảo vệ an toàn cho lệnh `down` và bộ Test:**
+  - Lệnh `down` (rollback) và toàn bộ test chỉ được phép chạy trên database có tên kết thúc bằng **`_test`** (mặc định: `fb_automation_test`) và **từ chối tuyệt đối khi `NODE_ENV=production`**.
+  - **Hướng dẫn tạo database test trên máy local (nếu chưa có):**
+    ```bash
+    createdb fb_automation_test
+    # Hoặc qua psql:
+    psql -d postgres -c "CREATE DATABASE fb_automation_test;"
+    ```
 
 ---
 
@@ -24,7 +34,7 @@ Các file thuộc Bước (b):
 
 | Nhóm | Bảng | Mục đích & Điểm thiết kế cốt lõi |
 | :--- | :--- | :--- |
-| **1. Người dùng & Phân quyền** | `users` | Lưu tài khoản `admin` và `sub_user` (người dùng phụ do Admin cấp). |
+| **1. Người dùng & Phân quyền** | `users` | Lưu tài khoản `admin` và `sub_user` (người dùng phụ do Admin cấp). Khóa tài khoản qua cờ `is_active`. |
 | | `user_page_permissions` | Gán quyền chi tiết (`can_create_post`, `can_schedule_post`, `can_publish_now`, `can_view_insights`) cho từng `sub_user` trên từng `fb_pages`. `admin` mặc định thấy mọi Page. |
 | **2. OAuth & Token chính** | `oauth_states` | Lưu `state_hash` (SHA-256) dùng 1 lần (`consumed_at`) kèm hạn `expires_at` chống CSRF. Mặc định `login_mode = 'business'`. |
 | | `fb_connected_accounts` | Lưu tài khoản Facebook chính kết nối OAuth (`login_mode = 'business'` kèm `login_config_id` cho `FB_LOGIN_CONFIG_ID`). Token dài hạn (`encrypted_user_token`) mã hóa **AES-256-GCM** kèm `encryption_key_id`, `encryption_iv`, `encryption_auth_tag`. Theo dõi `token_status` và `reauth_instructions`. |
@@ -50,7 +60,18 @@ Các file thuộc Bước (b):
    - **Quy tắc bắt buộc ở tầng ứng dụng:** Mọi câu truy vấn kiểm tra trùng `content_hash` hoặc đếm số bài đăng trong ngày (`max_posts_per_day`, `min_interval_seconds`) **bắt buộc phải kèm `AND is_dry_run = FALSE`** để khớp với partial index và không để các lần chạy thử chặn nhầm bài đăng thật.
 2. **Bảo vệ dữ liệu lịch sử bằng `ON DELETE RESTRICT`:**
    - Toàn bộ chuỗi `fb_connected_accounts → fb_pages → post_targets → post_insights_history` đều dùng `ON DELETE RESTRICT`.
-   - Khi ngắt kết nối tài khoản hoặc Page bị thu hồi quyền, hệ thống **chỉ đổi trạng thái** (`status = 'revoked'`, `token_status = 'revoked'`, `is_auto_post_enabled = FALSE`), tuyệt đối không xóa mất lịch sử bài đăng và thống kê.
 3. **Ràng buộc `chk_post_targets_fb_post_id_dry_run`:**
    - Khi `is_dry_run = TRUE`: bắt buộc `fb_post_id IS NULL`.
    - Khi `is_dry_run = FALSE` và `status = 'published'`: bắt buộc `fb_post_id IS NOT NULL` và không được là chuỗi rỗng (`btrim(fb_post_id) <> ''`).
+
+---
+
+## 4. Quy tắc Xóa Dữ liệu (Hard Delete vs Đánh dấu Trạng thái)
+
+1. **Bài đăng (`posts` & `post_targets`):**
+   - **Chỉ xóa cứng (`DELETE` vật lý):** Các bản nháp (`status = 'draft'`) hoặc các bài đã hủy (`status = 'cancelled'`) mà **chưa từng được đăng thật lên Facebook** (`fb_post_id IS NULL` trên toàn bộ `post_targets`) và **chưa phát sinh dữ liệu thống kê** (`post_insights_history`).
+   - **Đánh dấu thay vì xóa cứng:** Mọi bài đã đăng thật (`fb_post_id IS NOT NULL`) hoặc đã có dữ liệu trong `post_insights_history` tuyệt đối không được xóa cứng (đồng thời được khóa ngoại `ON DELETE RESTRICT` bảo vệ ở tầng DB). Khi người dùng yêu cầu hủy/ngừng, hệ thống chỉ chuyển trạng thái (`status = 'cancelled'` đối với các target chưa chạy) và giữ nguyên các target đã đăng để bảo toàn lịch sử đối soát & thống kê.
+2. **Tài khoản kết nối & Page (`fb_connected_accounts`, `fb_pages`):**
+   - Không bao giờ xóa cứng (`ON DELETE RESTRICT`). Khi ngắt kết nối hoặc Page bị gỡ quyền trên Meta, hệ thống chỉ đổi trạng thái (`status = 'revoked'`, `token_status = 'revoked'`, `is_auto_post_enabled = FALSE`).
+3. **Người dùng (`users`):**
+   - Không xóa cứng tài khoản người dùng (`posts.author_id` dùng `ON DELETE RESTRICT`). Khi cần vô hiệu hóa hoặc thu hồi quyền truy cập của người dùng phụ (`sub_user`), hệ thống khóa tài khoản bằng cách cập nhật **`is_active = FALSE`** (kèm thu hồi quyền trong `user_page_permissions` nếu cần) để giữ nguyên lịch sử người tạo bài và `audit_logs`.

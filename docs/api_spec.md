@@ -1,6 +1,6 @@
 # [Bước c] Đặc tả REST API, Cơ chế Xác thực, Phân quyền & Schema Validate
 
-Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thống (Base Path: `/api/v1`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và schema cơ sở dữ liệu qua 5 bản migration ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql), [002_sessions_and_idempotency.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.sql), [003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql), [004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql), [005_error_category_duplicate_target.sql](file:///Users/wter/Downloads/FB_Automation/migrations/005_error_category_duplicate_target.sql)).
+Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thống (Base Path: `/api/v1`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và schema cơ sở dữ liệu tại migration 001 ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)).
 
 > **Lưu ý về phiên bản, quyền và chính sách của Meta:** Mọi chi tiết phụ thuộc vào cấu hình thực tế trên Meta App (như danh sách `subscribed_fields` của Webhook Page, yêu cầu `tasks` cụ thể cho từng loại bài đăng, danh sách metric `/insights` còn hiệu lực sau đợt ngừng hỗ trợ của Meta, hay cấu hình URL Deauthorize / Data Deletion Callback) đều được đánh dấu **"cần đối chiếu tài liệu Meta"** và không tự suy đoán cứng.
 
@@ -51,19 +51,15 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      ```sql
      UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL;
      ```
-6. **Ghi chú Chuẩn hóa Email Chữ thường (`CHECK (email = lower(email))`) cho DB cũ:**
-   - Ràng buộc `chk_users_email_lowercase CHECK (email = lower(email))` nằm ở **Migration 003** ([003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql)).
-   - Do các bản migration thực thi tuần tự (`001 -> 002 -> 003 -> 004 -> 005`), trên một DB cũ đã có sẵn dữ liệu `users` chứa chữ hoa trước khi nâng cấp lên `003`, câu lệnh `ADD CONSTRAINT chk_users_email_lowercase` tại `003` sẽ báo lỗi ngay lập tức — **câu lệnh `UPDATE` đặt ở Migration 004 không bao giờ chạy tới và không thể cứu được DB cũ**.
-   - Vì vậy, nếu triển khai trên một cơ sở dữ liệu cũ có dữ liệu trước `003`, quản trị viên **bắt buộc phải chạy chuẩn hóa dữ liệu TRƯỚC KHI chạy Migration 003**:
-     1. Kiểm tra và xử lý các bản ghi trùng lặp sau khi hạ chữ thường: `SELECT lower(btrim(email)), COUNT(*) FROM users GROUP BY 1 HAVING COUNT(*) > 1;`.
-     2. Chạy câu lệnh chuẩn hóa: `UPDATE users SET email = lower(btrim(email)) WHERE email <> lower(btrim(email));` trước khi áp dụng `003` (hoặc trên hệ thống lớn dùng `ADD CONSTRAINT ... NOT VALID` rồi `VALIDATE CONSTRAINT` ngay tại bước thêm constraint).
+6. **Ràng buộc Email Chữ thường (`CHECK (email = lower(email))`):**
+   - Ràng buộc `chk_users_email_lowercase CHECK (email = lower(email))` trong migration 001 ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)) đảm bảo mọi địa chỉ email trong bảng `users` luôn được chuẩn hóa về chữ thường.
 
 ### 1.2. Lockout: Cửa sổ 15 phút, Tăng Nguyên tử, Bảng `auth_login_throttles` (`VARCHAR(160)`) & Chống Dò Email
-1. **Giới hạn `(IP, email)` độc lập bảng `users` (qua bảng `auth_login_throttles` — nâng `bucket_key` lên `VARCHAR(160)` ở Migration 004):**
+1. **Giới hạn `(IP, email)` độc lập bảng `users` (qua bảng `auth_login_throttles` trong migration 001):**
    - Trước khi truy vấn bảng `users`, server kiểm tra và tăng nguyên tử bộ đếm trong bảng `auth_login_throttles` cho 2 khóa:
      - `ip_email:<ip>:<sha256_hex(lower(email))>` (tối đa **5 lần thất bại / cửa sổ 15 phút**, khóa tạm `blocked_until = NOW() + INTERVAL '15 minutes'`).
      - `ip:<ip>` (tối đa **15 lần thất bại / cửa sổ 15 phút**).
-   - Cột `auth_login_throttles.bucket_key` được định nghĩa là **`VARCHAR(160)`** (Migration 004 nâng từ `VARCHAR(128)` lên `VARCHAR(160)`) để chứa dư dả tiền tố `ip_email:` (9 ký tự) + địa chỉ IPv6 đầy đủ/IPv4-mapped (tối đa 45 ký tự) + dấu `:` (1 ký tự) + SHA-256 hex 64 ký tự = 119 ký tự mà không bao giờ bị tràn độ dài.
+   - Cột `auth_login_throttles.bucket_key` được khai báo là **`VARCHAR(160)`** trong migration 001 để chứa dư dả tiền tố `ip_email:` (9 ký tự) + địa chỉ IPv6 đầy đủ/IPv4-mapped (tối đa 45 ký tự) + dấu `:` (1 ký tự) + SHA-256 hex 64 ký tự = 119 ký tự mà không bao giờ bị tràn độ dài.
    - Thiết kế này hoạt động **độc lập hoàn toàn với bảng `users`**, nên kẻ tấn công gửi email không tồn tại vẫn bị chặn sau 5 lần thử.
 2. **Băm giả (Dummy `scrypt`) cho Email lạ:**
    - Khi khởi động, server tạo sẵn một chuỗi `DUMMY_SCRYPT_HASH` trong RAM.
@@ -145,7 +141,7 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      ```
    - Chạy toàn bộ nghiệp vụ tạo DB (`posts`, `post_targets`, job `pg-boss`) và cập nhật `status_code` + `response_body` trong **cùng một DB transaction**.
    - **Danh sách đóng (whitelist) các mã trạng thái HTTP được lưu vào `idempotency_keys`:**
-     - **Chỉ lưu kết quả `2xx` (`200..299`) và đúng 5 mã lỗi nghiệp vụ `400, 403, 404, 409, 422`** (được cưỡng bức ở tầng DB bởi `CHECK chk_idempotency_response_status_pair` trong Migration 003).
+     - **Chỉ lưu kết quả `2xx` (`200..299`) và đúng 5 mã lỗi nghiệp vụ `400, 403, 404, 409, 422`** (được cưỡng bức ở tầng DB bởi `CHECK chk_idempotency_response_status_pair` trong migration 001).
      - **Tất cả các mã trạng thái khác — bao gồm `401`, `413`, `429` (rate limit / lockout tạm thời) và toàn bộ `5xx` (`500, 502, 503, 504...`) — tuyệt đối KHÔNG lưu vào `idempotency_keys`.** Khi gặp các mã này, transaction được rollback (hoặc xóa dòng khóa in-flight) để client có thể retry an toàn bằng chính `Idempotency-Key` đó; nếu code cố tình ghi `status_code = 500` hoặc `429` xuống DB thì PostgreSQL cũng từ chối ngay bởi `CHECK` constraint.
    - Nếu câu `INSERT ... ON CONFLICT` không chiếm được khóa (do khóa đang còn hạn):
      - Nếu `existing.request_hash !== request_hash` → trả ngay **`409 IDEMPOTENCY_CONFLICT`**.
@@ -170,7 +166,7 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      `effective_dry_run = (SERVER_DRY_RUN === true) || (target.is_dry_run === true)`
    - Nghĩa là nếu một `post_target` (hoặc `recurring_schedules`) được đánh dấu `is_dry_run = TRUE`, nó sẽ luôn chạy ở chế độ `dry-run` kể cả khi sau đó server đổi `DRY_RUN=false`. Ngược lại, nếu server đang bật `SERVER_DRY_RUN = true`, mọi target đều bị ép chạy `dry-run`.
 3. **Không va chạm `UNIQUE (post_id, page_id, is_dry_run)`, Tạo Target Mới & Xử lý Lỗi `23505`:**
-   - Bảng `post_targets` sử dụng ràng buộc **`UNIQUE (post_id, page_id, is_dry_run)`** (`uq_post_targets_post_page_dry_run` tại Migration 003).
+   - Bảng `post_targets` sử dụng ràng buộc **`UNIQUE (post_id, page_id, is_dry_run)`** (`uq_post_targets_post_page_dry_run` tại migration 001).
    - **Quy tắc 1 — Tạo target mới thay vì sửa cờ của dòng đã chạy xong:** Khi một bài đăng đã từng chạy thử (`is_dry_run = TRUE`, `status = 'published'`), nếu sau đó người dùng gọi đăng thật (`publish-now` / `schedule` khi `SERVER_DRY_RUN = false`), tầng Service **tạo một dòng `post_targets` mới với `is_dry_run = FALSE`** (giữ nguyên dòng `is_dry_run = TRUE` làm lịch sử đối chiếu, tuyệt đối không đổi cờ `is_dry_run` trên dòng đã chạy xong).
    - **Quy tắc 2 — Bắt lỗi PostgreSQL `23505` (`unique_violation`) tại Worker, Hủy dòng Dry-Run đang cố đổi cờ ngoài Transaction lỗi (hoặc qua `SAVEPOINT`) và không retry mù:**
      - Trong trường hợp đặc biệt khi một dòng `scheduled` đang mang `is_dry_run = TRUE` (do được tạo lúc server bật dry-run) được Worker chuyển trạng thái nguyên tử `UPDATE post_targets SET status = 'publishing', is_dry_run = FALSE WHERE id = $target_id ...` nhưng trên DB đã tồn tại sẵn một dòng đăng thật `(post_id, page_id, is_dry_run = FALSE)`, PostgreSQL sẽ ném lỗi SQLSTATE **`23505` (`unique_violation` trên `uq_post_targets_post_page_dry_run`)**.
@@ -178,7 +174,7 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      - Vì lỗi `23505` làm hỏng (abort) transaction hiện tại của PostgreSQL (`SQLSTATE 25P02`), Worker **phải thực hiện `ROLLBACK` transaction đã lỗi (hoặc dùng `SAVEPOINT sp_lock_target` trước câu `UPDATE` rồi `ROLLBACK TO SAVEPOINT sp_lock_target`)**, sau đó chạy **câu lệnh `UPDATE` riêng biệt** để hủy dòng dry-run đó:
        ```sql
        -- Lưu ý: last_error_code có kiểu INTEGER (dùng cho mã lỗi số của Meta Graph API) nên đặt là NULL;
-       -- phân loại lỗi nội bộ ghi vào last_error_category = 'DUPLICATE_REAL_TARGET' (Migration 005) và last_error_message.
+       -- phân loại lỗi nội bộ ghi vào last_error_category = 'DUPLICATE_REAL_TARGET' (migration 001) và last_error_message.
        UPDATE post_targets
        SET status = 'cancelled',
            last_error_code = NULL,
@@ -243,7 +239,7 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 3. **Kiểm tra quyền sở hữu `media_asset_ids`:**
    - Khi `sub_user` truyền `media_asset_ids`, hệ thống kiểm tra toàn bộ các media đó phải có `uploaded_by = req.user.id` và `status = 'ready'`.
 4. **DTO Whitelist nghiêm ngặt:**
-   - Mọi phản hồi API đều đi qua hàm serializer chỉ trích xuất đúng danh sách trường được phép (DTO Whitelist); **tuyệt đối không bao giờ trả về `encrypted_user_token`, `encrypted_page_token`, `encryption_iv`, `encryption_auth_tag`, `encryption_key_id`, `password_hash`, `token_hash`, `csrf_token_hash`**.
+   - Mọi phản hồi API đều đi qua hàm serializer chỉ trích xuất đúng danh sách trường được phép (DTO Whitelist); **tuyệt đối không bao giờ trả về `encrypted_user_token`, `encrypted_page_token`, `encryption_iv`, `encryption_auth_tag`, `encryption_key_id`, `password_hash`, `token_hash`**.
 5. **Gán quyền Page (`PUT /api/v1/users/:userId/page-permissions`):**
    - Mặc định tất cả các cờ quyền (`can_create_post`, `can_schedule_post`, `can_publish_now`, `can_view_insights`) là **`false`**.
    - Không giới hạn ở 50 phần tử (cho phép truyền toàn bộ Page của tài khoản), nhưng validate **không trùng lặp `page_id`** trong mảng `permissions`, và kiểm tra user đích (`:userId`) **bắt buộc có `role = 'sub_user'`** (từ chối với `400 INVALID_TARGET_USER_ROLE` nếu `:userId` là `admin`).
@@ -263,17 +259,17 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 3. **Lưu `storage_path` tương đối ngoài `public`:**
    - Cột `media_assets.storage_path` chỉ lưu đường dẫn tương đối (ví dụ `2026/11/<uuid_v4>.jpg`) tính từ thư mục gốc `MEDIA_STORAGE_DIR` (nằm ngoài `public`).
 
-### 2.6. Chính sách Lưu giữ Dữ liệu (Data Retention) & Chỉ mục Dọn dẹp (Migration 004)
+### 2.6. Chính sách Lưu giữ Dữ liệu (Data Retention) & Chỉ mục Dọn dẹp (migration 001)
 Job định kỳ `cleanup-expired` (chạy mỗi giờ, xóa theo lô `LIMIT 1000` để không khóa bảng) thực thi chính sách lưu giữ sau:
 1. **Bảng `webhook_events` (bao gồm cả trạng thái `failed`):**
-   - Khi tiếp nhận sự kiện tại `POST /api/v1/webhooks/facebook`, bản ghi được tạo với `status = 'received'` và `expires_at = NOW() + INTERVAL '30 days'`.
+   - Khi tiếp nhận sự kiện tại `POST /api/v1/webhooks/facebook`, bản ghi được tạo với `status = 'pending'` và `expires_at = NOW() + INTERVAL '30 days'`.
    - Khi Worker `webhook-event-process` xử lý xong ở trạng thái `processed` hoặc `ignored`: giữ nguyên hạn **30 ngày** (`expires_at = received_at + INTERVAL '30 days'`).
    - **Khi Worker chuyển sự kiện sang trạng thái `failed` (sau khi đã hết số lần retry):** Worker **bắt buộc đồng thời đặt `webhook_events.expires_at = NOW() + INTERVAL '90 days'`** trong câu lệnh `UPDATE`:
      ```sql
      UPDATE webhook_events
      SET status = 'failed',
          expires_at = NOW() + INTERVAL '90 days',
-         last_error = $2
+         error_message = $2
      WHERE id = $1;
      ```
    - **Job `cleanup-expired` xóa thống nhất theo `expires_at <= NOW()`:**
@@ -287,7 +283,7 @@ Job định kỳ `cleanup-expired` (chạy mỗi giờ, xóa theo lô `LIMIT 100
        LIMIT 1000
      );
      ```
-   - Chỉ mục hỗ trợ ([004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)):
+   - Chỉ mục hỗ trợ ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)):
      `CREATE INDEX idx_webhook_events_cleanup_expires ON webhook_events (expires_at) WHERE status IN ('processed', 'ignored', 'failed');`
 2. **Bảng `sessions` (cả phiên hết hạn `expires_at` và phiên đã thu hồi `revoked_at`):**
    - Phiên hết hạn tự nhiên (`expires_at <= NOW()`): xóa ngay trong chu kỳ `cleanup-expired`, sử dụng chỉ mục `idx_sessions_expires_at ON sessions (expires_at)`.
@@ -301,12 +297,12 @@ Job định kỳ `cleanup-expired` (chạy mỗi giờ, xóa theo lô `LIMIT 100
        LIMIT 1000
      );
      ```
-   - Chỉ mục hỗ trợ ([004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)):
+   - Chỉ mục hỗ trợ ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)):
      `CREATE INDEX idx_sessions_revoked_at ON sessions (revoked_at) WHERE revoked_at IS NOT NULL;`
 3. **Các bảng tạm khác:**
-   - `oauth_states`: xóa khi `expires_at <= NOW()` (`idx_oauth_states_expires_at`).
+   - `oauth_states`: xóa khi `expires_at <= NOW()` (`idx_oauth_states_all_expires_at`).
    - `idempotency_keys`: xóa khi `expires_at <= NOW()` (`idx_idempotency_keys_expires_at`).
-   - `auth_login_throttles`: xóa khi `window_started_at <= NOW() - INTERVAL '15 minutes' AND (blocked_until IS NULL OR blocked_until <= NOW())` (`idx_auth_login_throttles_cleanup`).
+   - `auth_login_throttles`: xóa khi `window_expires_at <= NOW() AND (blocked_until IS NULL OR blocked_until <= NOW())` (`idx_auth_login_throttles_expires`).
 
 ---
 

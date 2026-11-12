@@ -9,7 +9,7 @@
 --    gen_random_uuid() ở tầng core, và mã hóa AES-256-GCM / băm SHA-256
 --    được thực hiện tại tầng ứng dụng Node.js (node:crypto).
 -- 3. pg-boss@12.38.2 tự quản lý schema riêng (`pgboss`) khi khởi động,
---    nên các bảng nghiệp vụ dưới đây nằm ở schema `public`.
+--    nên 19 bảng nghiệp vụ dưới đây nằm ở schema `public`.
 -- =============================================================================
 
 -- Hàm trigger tự động cập nhật cột updated_at khi bản ghi thay đổi
@@ -22,7 +22,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- =============================================================================
--- PHẦN A: NGƯỜI DÙNG & PHÂN QUYỀN (RBAC)
+-- PHẦN A: NGƯỜI DÙNG, PHIÊN ĐĂNG NHẬP, CHỐNG BRUTE-FORCE & PHÂN QUYỀN (RBAC)
 -- =============================================================================
 
 CREATE TABLE users (
@@ -32,20 +32,68 @@ CREATE TABLE users (
   full_name VARCHAR(255) NOT NULL,
   role VARCHAR(32) NOT NULL CHECK (role IN ('admin', 'sub_user')),
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  failed_login_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_login_attempts >= 0),
+  last_failed_login_at TIMESTAMPTZ,
+  locked_until TIMESTAMPTZ,
   last_login_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_users_email_lowercase CHECK (email = lower(email))
 );
 
 CREATE TRIGGER trg_users_updated_at
 BEFORE UPDATE ON users
 FOR EACH ROW EXECUTE FUNCTION set_updated_at_timestamp();
 
+-- Bảng phiên đăng nhập (Opaque 32-byte random token -> lưu băm SHA-256 hex 64 ký tự)
+-- CSRF token được dẫn xuất stateless bằng HMAC-SHA256(CSRF_SERVER_SECRET, session.id) nên không lưu thô.
+CREATE TABLE sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash VARCHAR(64) NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  ip VARCHAR(64),
+  user_agent TEXT,
+  CONSTRAINT chk_sessions_token_hash_hex CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT chk_sessions_user_agent_len CHECK (user_agent IS NULL OR char_length(user_agent) <= 512),
+  CONSTRAINT chk_sessions_expires_after_created CHECK (expires_at > created_at)
+);
+
+CREATE INDEX idx_sessions_user_created
+  ON sessions (user_id, created_at DESC);
+
+CREATE INDEX idx_sessions_expires_at
+  ON sessions (expires_at);
+
+CREATE INDEX idx_sessions_active_user
+  ON sessions (user_id)
+  WHERE revoked_at IS NULL;
+
+CREATE INDEX idx_sessions_revoked_at
+  ON sessions (revoked_at)
+  WHERE revoked_at IS NOT NULL;
+
+-- Bảng giới hạn tần suất đăng nhập sai theo (IP, email_hash) và IP độc lập với bảng users
+CREATE TABLE auth_login_throttles (
+  bucket_key VARCHAR(160) PRIMARY KEY, -- VD: 'ip_email:<ip>:<sha256_email>' hoặc 'ip:<ip>'
+  attempt_count INTEGER NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
+  window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  window_expires_at TIMESTAMPTZ NOT NULL,
+  blocked_until TIMESTAMPTZ,
+  CONSTRAINT chk_login_throttles_window CHECK (window_expires_at > window_started_at)
+);
+
+CREATE INDEX idx_auth_login_throttles_expires
+  ON auth_login_throttles (window_expires_at);
+
 -- =============================================================================
 -- PHẦN B: KẾT NỐI OAUTH FACEBOOK & TÀI KHOẢN CHÍNH (AES-256-GCM + KEY_ID)
 -- =============================================================================
 
--- Lưu CSRF state dùng 1 lần cho luồng OAuth Facebook Login
+-- Lưu CSRF state dùng 1 lần cho luồng OAuth Facebook Login gắn với user_id của phiên Admin
 CREATE TABLE oauth_states (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   state_hash VARCHAR(64) NOT NULL UNIQUE, -- SHA-256 của chuỗi state gốc
@@ -55,11 +103,16 @@ CREATE TABLE oauth_states (
   redirect_uri TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
   consumed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_oauth_states_hash_hex CHECK (state_hash ~ '^[0-9a-f]{64}$')
 );
 
-CREATE INDEX idx_oauth_states_expires_at ON oauth_states (expires_at)
+CREATE INDEX idx_oauth_states_expires_at
+  ON oauth_states (expires_at)
   WHERE consumed_at IS NULL;
+
+CREATE INDEX idx_oauth_states_all_expires_at
+  ON oauth_states (expires_at);
 
 -- Tài khoản Facebook chính kết nối vào hệ thống
 CREATE TABLE fb_connected_accounts (
@@ -159,15 +212,15 @@ CREATE TRIGGER trg_fb_pages_updated_at
 BEFORE UPDATE ON fb_pages
 FOR EACH ROW EXECUTE FUNCTION set_updated_at_timestamp();
 
--- Phân quyền người dùng phụ (sub_user) trên từng Page cụ thể
+-- Phân quyền người dùng phụ (sub_user) trên từng Page cụ thể (Least Privilege: mặc định FALSE)
 CREATE TABLE user_page_permissions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   page_id UUID NOT NULL REFERENCES fb_pages(id) ON DELETE CASCADE,
-  can_create_post BOOLEAN NOT NULL DEFAULT TRUE,
-  can_schedule_post BOOLEAN NOT NULL DEFAULT TRUE,
-  can_publish_now BOOLEAN NOT NULL DEFAULT TRUE,
-  can_view_insights BOOLEAN NOT NULL DEFAULT TRUE,
+  can_create_post BOOLEAN NOT NULL DEFAULT FALSE,
+  can_schedule_post BOOLEAN NOT NULL DEFAULT FALSE,
+  can_publish_now BOOLEAN NOT NULL DEFAULT FALSE,
+  can_view_insights BOOLEAN NOT NULL DEFAULT FALSE,
   granted_by UUID REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -205,8 +258,39 @@ CREATE TABLE page_group_members (
 CREATE INDEX idx_page_group_members_page ON page_group_members (page_id);
 
 -- =============================================================================
--- PHẦN D: MEDIA ASSETS, LỊCH LẶP LẠI, BÀI ĐĂNG GỐC & PAGE ĐÍCH (POST TARGETS)
+-- PHẦN D: IDEMPOTENCY KEYS, MEDIA ASSETS, LỊCH LẶP LẠI, BÀI ĐĂNG GỐC & PAGE ĐÍCH
 -- =============================================================================
+
+-- Bảng kiểm soát Idempotency-Key ở tầng HTTP API (chỉ lưu 2xx và 5 mã 4xx nghiệp vụ)
+CREATE TABLE idempotency_keys (
+  key_hash VARCHAR(64) NOT NULL,               -- SHA-256(Idempotency-Key header)
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint VARCHAR(128) NOT NULL,              -- VD: 'POST /api/v1/posts'
+  request_hash VARCHAR(64) NOT NULL,           -- SHA-256(canonical request payload)
+  response_body JSONB,                         -- NULL khi request đang xử lý dở (in-flight)
+  status_code SMALLINT
+    CHECK (status_code IS NULL OR (status_code >= 100 AND status_code <= 599)),
+  locked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_until TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '2 minutes'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (user_id, endpoint, key_hash),
+  CONSTRAINT chk_idempotency_expires_after_created CHECK (expires_at > created_at),
+  CONSTRAINT chk_idempotency_key_hash_hex CHECK (key_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT chk_idempotency_request_hash_hex CHECK (request_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT chk_idempotency_response_status_pair CHECK (
+    (status_code IS NULL AND response_body IS NULL)
+    OR
+    (
+      status_code IS NOT NULL
+      AND response_body IS NOT NULL
+      AND ((status_code BETWEEN 200 AND 299) OR status_code IN (400, 403, 404, 409, 422))
+    )
+  )
+);
+
+CREATE INDEX idx_idempotency_keys_expires_at
+  ON idempotency_keys (expires_at);
 
 -- Lưu trữ thông tin file ảnh/video (ưu tiên upload local qua multer trước, hỗ trợ URL sau)
 CREATE TABLE media_assets (
@@ -219,8 +303,8 @@ CREATE TABLE media_assets (
   original_filename VARCHAR(255),
   mime_type VARCHAR(128) NOT NULL,
   file_size_bytes BIGINT CHECK (file_size_bytes IS NULL OR file_size_bytes > 0),
-  storage_path TEXT, -- Đường dẫn file local do multer lưu
-  remote_url TEXT,   -- URL media từ bên ngoài (hỗ trợ sau)
+  storage_path TEXT, -- Đường dẫn tương đối ngoài public do multer lưu
+  remote_url TEXT,   -- URL media từ bên ngoài (chống SSRF)
   sha256_checksum VARCHAR(64) NOT NULL,
   status VARCHAR(32) NOT NULL DEFAULT 'ready'
     CHECK (status IN ('ready', 'archived', 'deleted')),
@@ -228,7 +312,8 @@ CREATE TABLE media_assets (
   CONSTRAINT chk_media_source_location CHECK (
     (source_type = 'local_file' AND storage_path IS NOT NULL) OR
     (source_type = 'remote_url' AND remote_url IS NOT NULL)
-  )
+  ),
+  CONSTRAINT chk_media_assets_checksum_hex CHECK (sha256_checksum ~ '^[0-9a-f]{64}$')
 );
 
 CREATE INDEX idx_media_assets_checksum ON media_assets (sha256_checksum);
@@ -253,6 +338,7 @@ CREATE TABLE recurring_schedules (
   target_page_ids UUID[] NOT NULL DEFAULT '{}',
   target_group_ids UUID[] NOT NULL DEFAULT '{}',
   page_variants JSONB NOT NULL DEFAULT '{}'::jsonb, -- {"<page_uuid>": "Nội dung biến thể riêng"}
+  is_dry_run BOOLEAN NOT NULL DEFAULT TRUE,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   start_date DATE NOT NULL DEFAULT CURRENT_DATE,
   end_date DATE,
@@ -356,12 +442,15 @@ CREATE TABLE post_targets (
   is_dry_run BOOLEAN NOT NULL DEFAULT TRUE,
   dry_run_payload JSONB,
 
-  -- Theo dõi Retry, Khóa trạng thái & Đối soát bài kẹt (stuck-publishing-reconcile)
+  -- Theo dõi Retry, Lease/Heartbeat & Đối soát bài kẹt (stuck-publishing-reconcile)
   attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
   max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
   publishing_started_at TIMESTAMPTZ,
+  publishing_heartbeat_at TIMESTAMPTZ,
+  publishing_lease_expires_at TIMESTAMPTZ,
   published_at TIMESTAMPTZ,
   next_retry_at TIMESTAMPTZ,
+  needs_reconcile BOOLEAN NOT NULL DEFAULT FALSE,
   reconciled_at TIMESTAMPTZ,
   reconcile_status VARCHAR(32)
     CHECK (reconcile_status IS NULL OR reconcile_status IN (
@@ -373,25 +462,30 @@ CREATE TABLE post_targets (
     )),
   reconcile_note TEXT,
 
-  -- Phân loại lỗi Graph API chi tiết
+  -- Phân loại lỗi Graph API & lỗi nội bộ chi tiết
   last_error_code INTEGER,
   last_error_subcode INTEGER,
-  last_error_category VARCHAR(64)
-    CHECK (last_error_category IS NULL OR last_error_category IN (
+  last_error_category VARCHAR(64),
+  last_error_message TEXT,
+  last_fbtrace_id VARCHAR(128),
+
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+  CONSTRAINT uq_post_targets_post_page_dry_run UNIQUE (post_id, page_id, is_dry_run),
+  CONSTRAINT chk_post_targets_content_hash_hex CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT chk_post_targets_last_error_category CHECK (
+    last_error_category IS NULL OR last_error_category IN (
       'TOKEN_EXPIRED_190',
       'PAGE_BLOCKED_368',
       'INVALID_INPUT_OR_PERMISSION',
       'RATE_LIMIT_OR_BUC',
       'TRANSIENT_NETWORK_OR_5XX',
       'STUCK_RECONCILE_UNCONFIRMED',
-      'INTERNAL_ERROR'
-    )),
-  last_error_message TEXT,
-  last_fbtrace_id VARCHAR(128),
-
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (post_id, page_id),
+      'INTERNAL_ERROR',
+      'DUPLICATE_REAL_TARGET'
+    )
+  ),
 
   -- Ràng buộc toàn vẹn giữa trạng thái đăng thật, dry-run và fb_post_id:
   -- 1) Dòng is_dry_run = TRUE tuyệt đối không được có fb_post_id (bắt buộc fb_post_id IS NULL).
@@ -425,7 +519,7 @@ CREATE INDEX idx_post_targets_page_published_at
 
 -- Index phục vụ job quét bài kẹt ở trạng thái 'publishing' (stuck-publishing-reconcile)
 CREATE INDEX idx_post_targets_stuck_publishing
-  ON post_targets (publishing_started_at, updated_at)
+  ON post_targets (publishing_lease_expires_at, publishing_started_at, updated_at)
   WHERE status = 'publishing';
 
 -- Index phục vụ đối soát các bài hẹn giờ trực tiếp trên Facebook (scheduled_on_fb)
@@ -491,7 +585,9 @@ CREATE TABLE webhook_events (
     CHECK (status IN ('pending', 'processing', 'processed', 'failed', 'ignored')),
   error_message TEXT,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  processed_at TIMESTAMPTZ
+  processed_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
+  CONSTRAINT chk_webhook_events_delivery_hash_hex CHECK (delivery_hash ~ '^[0-9a-f]{64}$')
 );
 
 CREATE INDEX idx_webhook_events_status_received
@@ -500,6 +596,10 @@ CREATE INDEX idx_webhook_events_status_received
 
 CREATE INDEX idx_webhook_events_fb_page
   ON webhook_events (fb_page_id, received_at DESC);
+
+CREATE INDEX idx_webhook_events_cleanup_expires
+  ON webhook_events (expires_at)
+  WHERE status IN ('processed', 'ignored', 'failed');
 
 -- Bảng cảnh báo vận hành (Reauth 190, Khoá Page 368, Gỡ quyền Page, BUC 80001, Bài kẹt, Metric bị đổi tên)
 CREATE TABLE system_alerts (
@@ -542,7 +642,8 @@ CREATE TABLE audit_logs (
   ip_address VARCHAR(64),
   user_agent TEXT,
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_audit_logs_user_agent_len CHECK (user_agent IS NULL OR char_length(user_agent) <= 512)
 );
 
 CREATE INDEX idx_audit_logs_user_created ON audit_logs (user_id, created_at DESC);

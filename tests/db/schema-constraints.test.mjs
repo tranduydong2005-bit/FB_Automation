@@ -63,36 +63,26 @@ test('Bảo vệ an toàn: Từ chối chạy down/test nếu tên DB không k�
   assert.match(sanitized, /password=\[REDACTED\]/);
 });
 
-test('Migration runner: chạy up -> down (005, 004, 003, 002, 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+test('Migration runner: chạy up -> down -> up cho migration 001 trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
   await runMigrations('up', { database: DB_NAME });
 
-  // Rollback lần lượt 005 -> 004 -> 003 -> 002 -> 001
-  const down005 = await runMigrations('down', { database: DB_NAME });
-  assert.equal(down005[0].version, '005');
-  const down004 = await runMigrations('down', { database: DB_NAME });
-  assert.equal(down004[0].version, '004');
-  const down003 = await runMigrations('down', { database: DB_NAME });
-  assert.equal(down003[0].version, '003');
-  const down002 = await runMigrations('down', { database: DB_NAME });
-  assert.equal(down002[0].version, '002');
+  // Rollback migration 001
   const down001 = await runMigrations('down', { database: DB_NAME });
+  assert.equal(down001.length, 1);
   assert.equal(down001[0].version, '001');
 
   const afterAllDown = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterAllDown.length, 5);
-  for (const m of afterAllDown) {
-    assert.equal(m.status, 'pending');
-  }
+  assert.equal(afterAllDown.length, 1);
+  assert.equal(afterAllDown[0].version, '001');
+  assert.equal(afterAllDown[0].status, 'pending');
 
-  // Chạy lại up cho cả 001, 002, 003, 004 và 005
+  // Chạy lại up cho migration 001
   await runMigrations('up', { database: DB_NAME });
   const afterUp = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterUp.length, 5);
-  for (const [idx, expectedVer] of ['001', '002', '003', '004', '005'].entries()) {
-    assert.equal(afterUp[idx].version, expectedVer);
-    assert.equal(afterUp[idx].status, 'applied');
-    assert.equal(afterUp[idx].checksum_match, true);
-  }
+  assert.equal(afterUp.length, 1);
+  assert.equal(afterUp[0].version, '001');
+  assert.equal(afterUp[0].status, 'applied');
+  assert.equal(afterUp[0].checksum_match, true);
 
   const extRows = queryJson(`SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'`);
   assert.equal(extRows.length, 0, 'Không được cài đặt extension pgcrypto không cần thiết');
@@ -431,8 +421,8 @@ ROLLBACK;
   );
 });
 
-test('Migration 002 & 003: Bảng sessions, auth_login_throttles, idempotency_keys, UNIQUE(post_id,page_id,is_dry_run), default false permissions & CHECKs hoạt động đúng', () => {
-  // 1. Kiểm tra index sessions: đã bỏ idx_sessions_active_token, có idx_sessions_expires_at và idx_sessions_active_user
+test('Migration 001 (Auth, Idempotency & Permissions): Bảng sessions, auth_login_throttles, idempotency_keys, UNIQUE(post_id,page_id,is_dry_run), default false permissions & CHECKs hoạt động đúng', () => {
+  // 1. Kiểm tra index sessions: không có idx_sessions_active_token và không có cột csrf_token_hash; có idx_sessions_expires_at, idx_sessions_active_user, idx_sessions_revoked_at
   const sessionIdx = queryJson(`
     SELECT indexname FROM pg_indexes
     WHERE schemaname = 'public' AND tablename = 'sessions'
@@ -442,6 +432,13 @@ test('Migration 002 & 003: Bảng sessions, auth_login_throttles, idempotency_ke
   assert.equal(sessionIdx.includes('idx_sessions_active_token'), false);
   assert.equal(sessionIdx.includes('idx_sessions_expires_at'), true);
   assert.equal(sessionIdx.includes('idx_sessions_active_user'), true);
+  assert.equal(sessionIdx.includes('idx_sessions_revoked_at'), true);
+
+  const csrfCol = queryJson(`
+    SELECT column_name FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'sessions' AND column_name = 'csrf_token_hash'
+  `);
+  assert.equal(csrfCol.length, 0, 'Bảng sessions không được còn cột csrf_token_hash dư thừa');
 
   // 2. Kiểm tra email chữ hoa bị chặn bởi chk_users_email_lowercase
   assert.throws(
@@ -514,9 +511,9 @@ INSERT INTO post_targets (
   ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_C}', 'published', 'idem_dry_same_post', TRUE, NULL),
   ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_D}', 'published', 'idem_real_same_post', FALSE, 'page_100_post_real');
 
--- Kiểm tra sessions không cần lưu csrf_token_hash thô và auth_login_throttles
-INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at, ip, user_agent)
-VALUES ('00000000-0000-0000-0000-000000000001', '${HASH_A}', NULL, NOW() + INTERVAL '8 hours', '127.0.0.1', 'Mozilla/5.0');
+-- Kiểm tra sessions (không có csrf_token_hash) và auth_login_throttles
+INSERT INTO sessions (user_id, token_hash, expires_at, ip, user_agent)
+VALUES ('00000000-0000-0000-0000-000000000001', '${HASH_A}', NOW() + INTERVAL '8 hours', '127.0.0.1', 'Mozilla/5.0');
 
 INSERT INTO auth_login_throttles (bucket_key, attempt_count, window_expires_at)
 VALUES ('ip_email:127.0.0.1:${HASH_B}', 1, NOW() + INTERVAL '15 minutes');
@@ -552,7 +549,7 @@ ROLLBACK;
   assert.equal(parsed.targets_count, 2);
 });
 
-test('Migration 004: bucket_key VARCHAR(160), index lưu giữ sessions đã revoked & webhook_events failed, chặn lưu 500/429 ở idempotency_keys và bắt lỗi 23505 khi đổi is_dry_run TRUE->FALSE trùng', () => {
+test('Migration 001 (Retention, Throttles & 23505 Recovery): bucket_key VARCHAR(160), index lưu giữ sessions đã revoked & webhook_events failed, chặn lưu 500/429 ở idempotency_keys và xử lý lỗi 23505 khi đổi is_dry_run TRUE->FALSE trùng', () => {
   // 1. Kiểm tra độ dài cột auth_login_throttles.bucket_key = 160
   const colRows = queryJson(`
     SELECT character_maximum_length
@@ -645,7 +642,7 @@ COMMIT;
     /duplicate key value violates unique constraint "uq_post_targets_post_page_dry_run"/
   );
 
-  // 5. Kiểm tra đường xử lý lỗi 23505 đầy đủ (Migration 005):
+  // 5. Kiểm tra đường xử lý lỗi 23505 đầy đủ (migration 001):
   // Khi dòng dry-run (402) cố đổi sang is_dry_run = FALSE và gặp lỗi 23505,
   // sau khi khôi phục khỏi câu lệnh lỗi (qua EXCEPTION block / SAVEPOINT hoặc ngoài transaction lỗi),
   // câu UPDATE riêng hủy đúng dòng dry-run (402) với last_error_code = NULL (INTEGER),

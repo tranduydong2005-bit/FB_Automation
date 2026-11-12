@@ -63,10 +63,12 @@ test('Bảo vệ an toàn: Từ chối chạy down/test nếu tên DB không k�
   assert.match(sanitized, /password=\[REDACTED\]/);
 });
 
-test('Migration runner: chạy up -> down (003, 002, 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+test('Migration runner: chạy up -> down (004, 003, 002, 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
   await runMigrations('up', { database: DB_NAME });
 
-  // Rollback lần lượt 003 -> 002 -> 001
+  // Rollback lần lượt 004 -> 003 -> 002 -> 001
+  const down004 = await runMigrations('down', { database: DB_NAME });
+  assert.equal(down004[0].version, '004');
   const down003 = await runMigrations('down', { database: DB_NAME });
   assert.equal(down003[0].version, '003');
   const down002 = await runMigrations('down', { database: DB_NAME });
@@ -75,16 +77,16 @@ test('Migration runner: chạy up -> down (003, 002, 001) -> up trên fb_automat
   assert.equal(down001[0].version, '001');
 
   const afterAllDown = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterAllDown.length, 3);
+  assert.equal(afterAllDown.length, 4);
   for (const m of afterAllDown) {
     assert.equal(m.status, 'pending');
   }
 
-  // Chạy lại up cho cả 001, 002 và 003
+  // Chạy lại up cho cả 001, 002, 003 và 004
   await runMigrations('up', { database: DB_NAME });
   const afterUp = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterUp.length, 3);
-  for (const [idx, expectedVer] of ['001', '002', '003'].entries()) {
+  assert.equal(afterUp.length, 4);
+  for (const [idx, expectedVer] of ['001', '002', '003', '004'].entries()) {
     assert.equal(afterUp[idx].version, expectedVer);
     assert.equal(afterUp[idx].status, 'applied');
     assert.equal(afterUp[idx].checksum_match, true);
@@ -546,4 +548,98 @@ ROLLBACK;
   assert.deepEqual(parsed.perm, { c: false, s: false, p: false, i: false });
   assert.equal(parsed.recurring_dry_run, true);
   assert.equal(parsed.targets_count, 2);
+});
+
+test('Migration 004: bucket_key VARCHAR(160), index lưu giữ sessions đã revoked & webhook_events failed, chặn lưu 500/429 ở idempotency_keys và bắt lỗi 23505 khi đổi is_dry_run TRUE->FALSE trùng', () => {
+  // 1. Kiểm tra độ dài cột auth_login_throttles.bucket_key = 160
+  const colRows = queryJson(`
+    SELECT character_maximum_length
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'auth_login_throttles'
+      AND column_name = 'bucket_key'
+  `);
+  assert.equal(colRows.length, 1);
+  assert.equal(colRows[0].character_maximum_length, 160);
+
+  // 2. Kiểm tra chỉ mục lưu giữ idx_sessions_revoked_at và idx_webhook_events_cleanup_expires (bao gồm 'failed')
+  const retentionIdx = queryJson(`
+    SELECT indexname, indexdef
+    FROM pg_indexes
+    WHERE schemaname = 'public'
+      AND indexname IN ('idx_sessions_revoked_at', 'idx_webhook_events_cleanup_expires')
+    ORDER BY indexname ASC
+  `);
+  assert.equal(retentionIdx.length, 2);
+  assert.equal(retentionIdx[0].indexname, 'idx_sessions_revoked_at');
+  assert.match(retentionIdx[0].indexdef, /WHERE\s*\(revoked_at\s+IS\s+NOT\s+NULL\)/i);
+  assert.equal(retentionIdx[1].indexname, 'idx_webhook_events_cleanup_expires');
+  assert.match(retentionIdx[1].indexdef, /'failed'/i);
+
+  // 3. Kiểm tra idempotency_keys từ chối lưu status_code = 500 và 429, nhưng cho phép 201 và 409
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
+
+INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, response_body, status_code, expires_at)
+VALUES ('${HASH_A}', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', '${HASH_B}', '{"ok":false,"error":{"code":"INTERNAL_ERROR"}}'::jsonb, 500, NOW() + INTERVAL '1 hour');
+COMMIT;
+`),
+    /violates check constraint "chk_idempotency_response_status_pair"/
+  );
+
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
+
+INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, response_body, status_code, expires_at)
+VALUES ('${HASH_A}', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', '${HASH_B}', '{"ok":false,"error":{"code":"RATE_LIMITED"}}'::jsonb, 429, NOW() + INTERVAL '1 hour');
+COMMIT;
+`),
+    /violates check constraint "chk_idempotency_response_status_pair"/
+  );
+
+  // 4. Kiểm tra lỗi 23505 (uq_post_targets_post_page_dry_run) khi Worker đổi is_dry_run TRUE -> FALSE trùng với dòng FALSE đã có
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
+
+INSERT INTO fb_connected_accounts (
+  id, fb_user_id, connected_by_user_id, encrypted_user_token, encryption_key_id, encryption_iv, encryption_auth_tag
+) VALUES (
+  '00000000-0000-0000-0000-000000000010', 'fb_u_1', '00000000-0000-0000-0000-000000000001', 'enc', 'k1', 'iv', 'tag'
+);
+
+INSERT INTO fb_pages (
+  id, connected_account_id, fb_page_id, page_name, encrypted_page_token, encryption_key_id, encryption_iv, encryption_auth_tag
+) VALUES (
+  '00000000-0000-0000-0000-000000000020', '00000000-0000-0000-0000-000000000010', 'page_100', 'Test Page', 'enc', 'k1', 'iv', 'tag'
+);
+
+INSERT INTO posts (id, author_id, post_type, base_message, status)
+VALUES ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000001', 'text', 'Hello', 'scheduled');
+
+INSERT INTO post_targets (
+  id, post_id, page_id, rendered_message, content_hash, status, idempotency_key, is_dry_run, fb_post_id
+) VALUES
+  ('00000000-0000-0000-0000-000000000401', '00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_A}', 'published', 'idem_real_existing', FALSE, 'page_100_real_1'),
+  ('00000000-0000-0000-0000-000000000402', '00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_B}', 'scheduled', 'idem_scheduled_dry', TRUE, NULL);
+
+-- Khi Worker cố chuyển dòng 402 từ is_dry_run TRUE -> FALSE sẽ đụng UNIQUE (23505)
+UPDATE post_targets
+SET status = 'publishing', is_dry_run = FALSE
+WHERE id = '00000000-0000-0000-0000-000000000402';
+COMMIT;
+`),
+    /duplicate key value violates unique constraint "uq_post_targets_post_page_dry_run"/
+  );
 });

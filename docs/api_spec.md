@@ -1,8 +1,8 @@
 # [Bước c] Đặc tả REST API, Cơ chế Xác thực, Phân quyền & Schema Validate
 
-Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thống (Base Path: `/api/v1`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và schema cơ sở dữ liệu qua 3 bản migration ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql), [002_sessions_and_idempotency.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.sql), [003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql)).
+Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thống (Base Path: `/api/v1`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và schema cơ sở dữ liệu qua 4 bản migration ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql), [002_sessions_and_idempotency.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.sql), [003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql), [004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)).
 
-> **Lưu ý về phiên bản, quyền và chính sách của Meta:** Mọi chi tiết phụ thuộc vào cấu hình thực tế trên Meta App (như danh sách `subscribed_fields` của Webhook Page, yêu cầu `tasks` cụ thể cho từng loại bài đăng, danh sách metric `/insights` còn hiệu lực sau đợt ngừng hỗ trợ của Meta, hay cấu hình URL Deauthorize / Data Deletion Callback) đều được đánh dấu **"cần đối chiếu tài liệu Meta / kiểm tra trong App Dashboard"** và không tự suy đoán cứng.
+> **Lưu ý về phiên bản, quyền và chính sách của Meta:** Mọi chi tiết phụ thuộc vào cấu hình thực tế trên Meta App (như danh sách `subscribed_fields` của Webhook Page, yêu cầu `tasks` cụ thể cho từng loại bài đăng, danh sách metric `/insights` còn hiệu lực sau đợt ngừng hỗ trợ của Meta, hay cấu hình URL Deauthorize / Data Deletion Callback) đều được đánh dấu **"cần đối chiếu tài liệu Meta"** và không tự suy đoán cứng.
 
 ---
 
@@ -21,16 +21,24 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
        .digest('base64url');
      ```
    - Nhờ đó, cả `POST /api/v1/auth/login` và `GET /api/v1/auth/me` đều trả được `csrf_token` cho giao diện web mà không bao giờ phải lưu giá trị thô trong DB. Khi xác thực header `X-CSRF-Token`, server tính lại `expectedBuf` từ `session.id` hiện tại và so sánh với `headerBuf` bằng `crypto.timingSafeEqual` (kiểm tra `headerBuf.length === expectedBuf.length` trước).
-3. **Quy tắc Tách Kênh `Authorization: Bearer` và Cookie `__Host-fb_session`:**
-   - **Quy tắc ưu tiên tuyệt đối:** Nếu request có mặt header `Authorization` bắt đầu bằng `Bearer `, middleware **chỉ sử dụng giá trị `Bearer` token đó để xác thực** (bỏ qua hoàn toàn Cookie kể cả khi trình duyệt gửi kèm; nếu `Bearer` token sai/hết hạn thì trả `401 UNAUTHORIZED` ngay, không fallback sang Cookie).
-   - **Khi xác thực bằng Cookie (`__Host-fb_session`):**
-     - Cookie bắt buộc dùng tiền tố bảo mật **`__Host-fb_session`** với các cờ:
-       `__Host-fb_session=<raw_token>; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=<ttl>` (không đặt thuộc tính `Domain`, đúng chuẩn tiền tố `__Host-`).
+3. **Cấu hình `COOKIE_SECURE` và Quy tắc Tách Kênh `Authorization: Bearer` vs Cookie:**
+   - **Biến cấu hình `COOKIE_SECURE` (`true` | `false`):**
+     - Khi `NODE_ENV=production`, hệ thống cưỡng bức `COOKIE_SECURE=true` (nếu cấu hình `false` khi khởi động ở production thì báo lỗi fail-fast).
+     - Khi **`COOKIE_SECURE=true`** (chạy trên HTTPS): sử dụng tên cookie **`__Host-fb_session`** với các cờ:
+       `__Host-fb_session=<raw_token>; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=<ttl>` (không đặt thuộc tính `Domain`, đúng chuẩn RFC 6265bis cho tiền tố `__Host-`).
+     - Khi **`COOKIE_SECURE=false`** (chỉ dùng khi phát triển local qua HTTP thường như `http://localhost:3000`, nơi trình duyệt từ chối lưu cookie `__Host-` nếu không có cờ `Secure`): hệ thống tự động đổi sang tên cookie **`fb_session`** với các cờ:
+       `fb_session=<raw_token>; HttpOnly; SameSite=Lax; Path=/; Max-Age=<ttl>`.
+   - **Quy tắc ưu tiên tuyệt đối giữa `Bearer` và Cookie:** Nếu request có mặt header `Authorization` bắt đầu bằng `Bearer `, middleware **chỉ sử dụng giá trị `Bearer` token đó để xác thực** (bỏ qua hoàn toàn Cookie kể cả khi trình duyệt gửi kèm; nếu `Bearer` token sai/hết hạn thì trả `401 UNAUTHORIZED` ngay, không fallback sang Cookie).
+   - **Khi xác thực bằng Cookie (`__Host-fb_session` hoặc `fb_session`):**
      - Với mọi request thay đổi trạng thái (`POST`, `PUT`, `PATCH`, `DELETE`) xác thực bằng Cookie, server **bắt buộc kiểm tra đồng thời 2 chốt**:
        1. Header `X-CSRF-Token` hợp lệ (khớp `HMAC(CSRF_SERVER_SECRET, session.id)` qua `timingSafeEqual`).
        2. Kiểm tra `Origin` / `Referer`: lấy `Origin` (nếu thiếu `Origin` thì trích xuất origin từ header `Referer`; **nếu thiếu cả `Origin` lẫn `Referer` thì từ chối ngay với `403 ORIGIN_REQUIRED`**). Giá trị origin phải khớp chính xác 100% với một phần tử trong `CORS_ALLOWED_ORIGINS`.
-   - **Chống Login CSRF trên `POST /api/v1/auth/login`:**
-     - Endpoint `POST /api/v1/auth/login` (dù chưa có session) vẫn **bắt buộc kiểm tra `Origin` / `Referer` khớp chính xác với `CORS_ALLOWED_ORIGINS`** khi request đến từ trình duyệt (hoặc khi không có header dành riêng cho API client). Nếu thiếu cả `Origin` và `Referer` (trừ khi gọi từ CLI/test gửi kèm header `X-Client-Type: api`), server từ chối với `403 ORIGIN_REQUIRED`.
+   - **Chống Login CSRF trên `POST /api/v1/auth/login` (Không dùng ngoại lệ header `X-Client-Type: api`):**
+     - **Bỏ hoàn toàn ngoại lệ `X-Client-Type: api`** tại `/api/v1/auth/login`.
+     - Nếu request tới `POST /api/v1/auth/login` có mặt header `Origin` hoặc `Referer`: giá trị origin **bắt buộc phải khớp chính xác 100%** với `CORS_ALLOWED_ORIGINS` (nếu không khớp → từ chối ngay với `403 ORIGIN_MISMATCH`).
+     - Nếu request tới `POST /api/v1/auth/login` **thiếu cả `Origin` lẫn `Referer`**:
+       - Khi `NODE_ENV === 'production'`: **từ chối ngay với `403 ORIGIN_REQUIRED`** trên `/api/v1/auth/login` (vì endpoint này thiết lập Cookie phiên cho trình duyệt; các client API tự động ở production sử dụng Bearer token riêng không dùng luồng cấp Cookie).
+       - Chỉ khi `NODE_ENV !== 'production'` (môi trường dev/test chạy script hoặc integration test không gửi `Origin`), server mới cho phép xử lý đăng nhập nhưng **không gắn header `Set-Cookie`** trong phản hồi (chỉ trả `token` trong body để client dùng với `Authorization: Bearer`).
 4. **TTL Tuyệt đối (`expires_at`) & Idle Timeout (`last_activity_at`):**
    - Mỗi phiên có hai ngưỡng thời gian:
      - **TTL tuyệt đối (`expires_at`):** Mặc định `24 giờ` kể từ khi đăng nhập (`SESSION_ABSOLUTE_TTL_SEC = 86400`).
@@ -43,12 +51,18 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      ```sql
      UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL;
      ```
+6. **Ghi chú Chuẩn hóa Email Chữ thường (`CHECK (email = lower(email))`) cho DB cũ:**
+   - Ràng buộc `chk_users_email_lowercase CHECK (email = lower(email))` đảm bảo mọi email trong bảng `users` luôn ở dạng chữ thường.
+   - Khi triển khai migration trên một cơ sở dữ liệu đã có dữ liệu lịch sử từ trước, cần thực hiện chuẩn hóa trước khi áp dụng hoặc xác thực constraint:
+     1. Kiểm tra xung đột trùng lặp sau khi hạ chữ thường: `SELECT lower(btrim(email)), COUNT(*) FROM users GROUP BY 1 HAVING COUNT(*) > 1;` và xử lý gộp/đổi tên nếu có.
+     2. Chạy câu lệnh chuẩn hóa `UPDATE users SET email = lower(btrim(email)) WHERE email <> lower(btrim(email));` (đã được đưa vào đầu [004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)), hoặc dùng `ADD CONSTRAINT ... NOT VALID` rồi `VALIDATE CONSTRAINT` sau khi cập nhật xong.
 
-### 1.2. Lockout: Cửa sổ 15 phút, Tăng Nguyên tử, Bảng `auth_login_throttles` & Chống Dò Email
-1. **Giới hạn `(IP, email)` độc lập bảng `users` (qua bảng `auth_login_throttles` — Migration 003):**
+### 1.2. Lockout: Cửa sổ 15 phút, Tăng Nguyên tử, Bảng `auth_login_throttles` (`VARCHAR(160)`) & Chống Dò Email
+1. **Giới hạn `(IP, email)` độc lập bảng `users` (qua bảng `auth_login_throttles` — nâng `bucket_key` lên `VARCHAR(160)` ở Migration 004):**
    - Trước khi truy vấn bảng `users`, server kiểm tra và tăng nguyên tử bộ đếm trong bảng `auth_login_throttles` cho 2 khóa:
      - `ip_email:<ip>:<sha256_hex(lower(email))>` (tối đa **5 lần thất bại / cửa sổ 15 phút**, khóa tạm `blocked_until = NOW() + INTERVAL '15 minutes'`).
      - `ip:<ip>` (tối đa **15 lần thất bại / cửa sổ 15 phút**).
+   - Cột `auth_login_throttles.bucket_key` được định nghĩa là **`VARCHAR(160)`** (Migration 004 nâng từ `VARCHAR(128)` lên `VARCHAR(160)`) để chứa dư dả tiền tố `ip_email:` (9 ký tự) + địa chỉ IPv6 đầy đủ/IPv4-mapped (tối đa 45 ký tự) + dấu `:` (1 ký tự) + SHA-256 hex 64 ký tự = 119 ký tự mà không bao giờ bị tràn độ dài.
    - Thiết kế này hoạt động **độc lập hoàn toàn với bảng `users`**, nên kẻ tấn công gửi email không tồn tại vẫn bị chặn sau 5 lần thử.
 2. **Băm giả (Dummy `scrypt`) cho Email lạ:**
    - Khi khởi động, server tạo sẵn một chuỗi `DUMMY_SCRYPT_HASH` trong RAM.
@@ -106,9 +120,9 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 
 ---
 
-## 2. Idempotency, Dry-Run, Quota, Phân quyền & Bảo mật Media
+## 2. Idempotency, Dry-Run, Quota, Phân quyền, Bảo mật Media & Lưu giữ Dữ liệu
 
-### 2.1. Quy trình `idempotency_keys` Nguyên tử, Lưu tối thiểu & Kiểm tra lại Quyền khi Replay
+### 2.1. Quy trình `idempotency_keys` Nguyên tử, Danh sách Mã Lưu, Lưu tối thiểu & Kiểm tra lại Quyền khi Replay
 1. **Chèn khóa, chạy nghiệp vụ và lưu response:**
    - Băm `key_hash = sha256_hex(Idempotency-Key)` và `request_hash = sha256_hex(canonical_json({ params, query, body }))`.
    - Thực hiện upsert có điều kiện chiếm lại khóa đã hết hạn (`expires_at <= NOW()`) hoặc khóa bị treo quá hạn in-flight (`response_body IS NULL AND locked_until <= NOW()`):
@@ -129,12 +143,14 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      RETURNING *;
      ```
    - Chạy toàn bộ nghiệp vụ tạo DB (`posts`, `post_targets`, job `pg-boss`) và cập nhật `status_code` + `response_body` trong **cùng một DB transaction**.
-   - **Chỉ lưu kết quả `2xx` (`200..299`) và `4xx` nghiệp vụ (`400, 403, 404, 409, 422`)** (được bảo vệ bởi `CHECK chk_idempotency_response_status_pair` ở Migration 003). Nếu xảy ra lỗi `5xx` (rollback transaction), khóa không bị giữ lại để client có thể retry an toàn.
+   - **Danh sách đóng (whitelist) các mã trạng thái HTTP được lưu vào `idempotency_keys`:**
+     - **Chỉ lưu kết quả `2xx` (`200..299`) và đúng 5 mã lỗi nghiệp vụ `400, 403, 404, 409, 422`** (được cưỡng bức ở tầng DB bởi `CHECK chk_idempotency_response_status_pair` trong Migration 003).
+     - **Tất cả các mã trạng thái khác — bao gồm `401`, `413`, `429` (rate limit / lockout tạm thời) và toàn bộ `5xx` (`500, 502, 503, 504...`) — tuyệt đối KHÔNG lưu vào `idempotency_keys`.** Khi gặp các mã này, transaction được rollback (hoặc xóa dòng khóa in-flight) để client có thể retry an toàn bằng chính `Idempotency-Key` đó; nếu code cố tình ghi `status_code = 500` hoặc `429` xuống DB thì PostgreSQL cũng từ chối ngay bởi `CHECK` constraint.
    - Nếu câu `INSERT ... ON CONFLICT` không chiếm được khóa (do khóa đang còn hạn):
      - Nếu `existing.request_hash !== request_hash` → trả ngay **`409 IDEMPOTENCY_CONFLICT`**.
      - Nếu `existing.response_body IS NULL` (request trước đang chạy và `locked_until > NOW()`) → trả ngay **`409 IDEMPOTENCY_CONFLICT`** (`"Request cùng Idempotency-Key đang được xử lý"`).
 2. **Lưu Response tối thiểu, Dựng lại từ DB & Kiểm tra lại Quyền Page khi Replay:**
-   - Cột `response_body` trong `idempotency_keys` chỉ lưu dữ liệu tham chiếu tối thiểu (ví dụ `{ post_id, target_ids, schedule_id }` đối với `2xx`, hoặc `{ error_code, message, details }` đối với `4xx`).
+   - Cột `response_body` trong `idempotency_keys` chỉ lưu dữ liệu tham chiếu tối thiểu (ví dụ `{ post_id, target_ids, schedule_id }` đối với `2xx`, hoặc `{ error_code, message, details }` đối với `400/403/404/409/422`).
    - Khi client replay cùng `Idempotency-Key` + cùng `request_hash`:
      1. Server **bắt buộc kiểm tra lại quyền hiện tại của user trên các Page liên quan** (`user_page_permissions`, `users.is_active`). Nếu sau lần gọi đầu tiên user đã bị thu hồi quyền trên Page đó, lần replay sẽ trả về `403 PAGE_ACCESS_DENIED` (không làm rò rỉ dữ liệu Page đã mất quyền).
      2. Nếu quyền hợp lệ, server đọc lại trạng thái mới nhất của `posts` / `post_targets` từ DB, dựng lại DTO qua whitelist và trả về kèm header `Idempotent-Replayed: true`.
@@ -146,15 +162,16 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
    - Ở lần chạy kế tiếp (tự động hoặc qua `POST /api/v1/post-targets/:targetId/retry`), nếu `needs_reconcile = TRUE`, Worker **phải chạy bước đối soát (`reconcile`) qua `/published_posts` (hoặc `/scheduled_posts`) trước tiên**; chỉ khi xác nhận bài chưa lên Facebook mới được phép gọi lại `POST`.
    - Trong suốt quá trình `publishing`, Worker cấp phát lease `publishing_lease_expires_at = NOW() + INTERVAL '5 minutes'` và cập nhật nhịp tim `publishing_heartbeat_at = NOW()` mỗi 60 giây.
 
-### 2.2. Quy tắc `dry_run` Một chiều, Thời điểm Đánh giá & Tách `UNIQUE`
+### 2.2. Quy tắc `dry_run` Một chiều, Thời điểm Đánh giá, Tạo Target Mới & Xử lý Lỗi `23505`
 1. **Một chiều ở Request:** Client chỉ được phép truyền `dry_run: true` (`z.literal(true).optional()`). Truyền `dry_run: false` bị từ chối ngay (`400 VALIDATION_ERROR`).
 2. **Đánh giá tại Thời điểm Chạy (Execution-time Evaluation):**
    - Công thức quyết định tại Worker:
      `effective_dry_run = (SERVER_DRY_RUN === true) || (target.is_dry_run === true)`
    - Nghĩa là nếu một `post_target` (hoặc `recurring_schedules`) được đánh dấu `is_dry_run = TRUE`, nó sẽ luôn chạy ở chế độ `dry-run` kể cả khi sau đó server đổi `DRY_RUN=false`. Ngược lại, nếu server đang bật `SERVER_DRY_RUN = true`, mọi target đều bị ép chạy `dry-run`.
-   - Việc chuyển `post_targets.is_dry_run` từ `TRUE` sang `FALSE` (khi một bài được tạo lúc `SERVER_DRY_RUN=false` và không ép `dry_run: true`) **chỉ diễn ra tường minh trong câu lệnh `UPDATE` khóa trạng thái nguyên tử (`SET status = 'publishing', is_dry_run = $effective_dry_run`)** trước khi gọi Graph API.
-3. **Không va chạm `UNIQUE` giữa Dry-Run và Đăng thật:**
-   - Bảng `post_targets` sử dụng ràng buộc **`UNIQUE (post_id, page_id, is_dry_run)`** (`uq_post_targets_post_page_dry_run` tại Migration 003). Nhờ đó, người dùng có thể chạy thử một bài đăng với `dry_run: true` (`is_dry_run = TRUE`) rồi sau đó đăng thật chính bài đó (`is_dry_run = FALSE`) lên cùng Page mà không bị đụng khóa duy nhất.
+3. **Không va chạm `UNIQUE (post_id, page_id, is_dry_run)`, Tạo Target Mới & Xử lý Lỗi `23505`:**
+   - Bảng `post_targets` sử dụng ràng buộc **`UNIQUE (post_id, page_id, is_dry_run)`** (`uq_post_targets_post_page_dry_run` tại Migration 003).
+   - **Quy tắc 1 — Tạo target mới thay vì sửa cờ của dòng đã chạy xong:** Khi một bài đăng đã từng chạy thử (`is_dry_run = TRUE`, `status = 'published'`), nếu sau đó người dùng gọi đăng thật (`publish-now` / `schedule` khi `SERVER_DRY_RUN = false`), tầng Service **tạo một dòng `post_targets` mới với `is_dry_run = FALSE`** (giữ nguyên dòng `is_dry_run = TRUE` làm lịch sử đối chiếu, tuyệt đối không đổi cờ `is_dry_run` trên dòng đã chạy xong).
+   - **Quy tắc 2 — Bắt lỗi PostgreSQL `23505` (`unique_violation`) tại Worker và không retry mù:** Trong trường hợp đặc biệt khi một dòng `scheduled` đang có `is_dry_run = TRUE` (do tạo lúc server đang bật dry-run) được Worker chuyển trạng thái nguyên tử `UPDATE post_targets SET status = 'publishing', is_dry_run = FALSE ...` và đụng phải một dòng `(post_id, page_id, is_dry_run = FALSE)` đã tồn tại sẵn trên DB, PostgreSQL sẽ ném lỗi SQLSTATE **`23505` (`unique_violation` trên `uq_post_targets_post_page_dry_run`)**. Worker **bắt buộc bắt riêng `err.code === '23505'`**, cập nhật dòng bị trùng thành `status = 'cancelled', last_error_code = 'DUPLICATE_REAL_TARGET_23505', last_error_message = 'Target đăng thật cho (post_id, page_id) đã tồn tại'` rồi **kết thúc job ngay lập tức (tuyệt đối không retry mù)**.
 
 ### 2.3. Quản lý Quota (`FOR UPDATE`), `allowed_time_windows`, `fb_native`, Bulk & Dedup Lock
 1. **Khóa `FOR UPDATE` dòng Page & Tính cả `publishing` / `scheduled_on_fb` vào Quota:**
@@ -228,6 +245,43 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 3. **Lưu `storage_path` tương đối ngoài `public`:**
    - Cột `media_assets.storage_path` chỉ lưu đường dẫn tương đối (ví dụ `2026/11/<uuid_v4>.jpg`) tính từ thư mục gốc `MEDIA_STORAGE_DIR` (nằm ngoài `public`).
 
+### 2.6. Chính sách Lưu giữ Dữ liệu (Data Retention) & Chỉ mục Dọn dẹp (Migration 004)
+Job định kỳ `cleanup-expired` (chạy mỗi giờ, xóa theo lô `LIMIT 1000` để không khóa bảng) thực thi chính sách lưu giữ sau:
+1. **Bảng `webhook_events` (bao gồm cả trạng thái `failed`):**
+   - Sự kiện đã xử lý xong (`status IN ('processed', 'ignored')`): giữ **30 ngày** (`expires_at = received_at + INTERVAL '30 days'`).
+   - Sự kiện lỗi vĩnh viễn sau khi hết số lần retry (`status = 'failed'`): giữ **90 ngày** để phục vụ điều tra sự cố (`UPDATE webhook_events SET status = 'failed', expires_at = NOW() + INTERVAL '90 days'`).
+   - Câu lệnh dọn dẹp:
+     ```sql
+     DELETE FROM webhook_events
+     WHERE id IN (
+       SELECT id FROM webhook_events
+       WHERE status IN ('processed', 'ignored', 'failed')
+         AND expires_at <= NOW()
+       ORDER BY expires_at ASC
+       LIMIT 1000
+     );
+     ```
+   - Chỉ mục hỗ trợ ([004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)):
+     `CREATE INDEX idx_webhook_events_cleanup_expires ON webhook_events (expires_at) WHERE status IN ('processed', 'ignored', 'failed');`
+2. **Bảng `sessions` (cả phiên hết hạn `expires_at` và phiên đã thu hồi `revoked_at`):**
+   - Phiên hết hạn tự nhiên (`expires_at <= NOW()`): xóa ngay trong chu kỳ `cleanup-expired`, sử dụng chỉ mục `idx_sessions_expires_at ON sessions (expires_at)`.
+   - Phiên đã bị thu hồi chủ động (`revoked_at IS NOT NULL`): giữ lại **7 ngày kể từ `revoked_at`** để phục vụ đối chiếu bảo mật, sau đó xóa theo lô:
+     ```sql
+     DELETE FROM sessions
+     WHERE id IN (
+       SELECT id FROM sessions
+       WHERE (revoked_at IS NOT NULL AND revoked_at <= NOW() - INTERVAL '7 days')
+          OR (expires_at <= NOW())
+       LIMIT 1000
+     );
+     ```
+   - Chỉ mục hỗ trợ ([004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)):
+     `CREATE INDEX idx_sessions_revoked_at ON sessions (revoked_at) WHERE revoked_at IS NOT NULL;`
+3. **Các bảng tạm khác:**
+   - `oauth_states`: xóa khi `expires_at <= NOW()` (`idx_oauth_states_expires_at`).
+   - `idempotency_keys`: xóa khi `expires_at <= NOW()` (`idx_idempotency_keys_expires_at`).
+   - `auth_login_throttles`: xóa khi `window_started_at <= NOW() - INTERVAL '15 minutes' AND (blocked_until IS NULL OR blocked_until <= NOW())` (`idx_auth_login_throttles_cleanup`).
+
 ---
 
 ## 3. Danh sách Đầy đủ các Endpoint Gom nhóm theo Thứ tự Làm (`P0` / `P1` / `P2`)
@@ -245,8 +299,8 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 
 | Mã | Ưu tiên | Method & Endpoint | Mô tả | `admin` | `sub_user` | Quyền theo Page / Ghi chú bảo mật |
 | :--- | :---: | :--- | :--- | :---: | :---: | :--- |
-| M1.1 | **P0** | `POST /api/v1/auth/login` | Đăng nhập, kiểm tra `Origin`/`Referer`, kiểm tra `auth_login_throttles` & `users.locked_until`, tạo `sessions` (32B token), set Cookie `__Host-fb_session` + trả `token` & `csrf_token` | ✅ | ✅ | Băm giả nếu email lạ; khóa tạm 15m sau 5 lần sai; ghi `audit_logs`. |
-| M1.2 | **P0** | `POST /api/v1/auth/logout` | Đăng xuất: đặt `sessions.revoked_at = NOW()`, xóa Cookie `__Host-fb_session` | ✅ | ✅ | Bắt buộc `X-CSRF-Token` + `Origin` nếu dùng Cookie. |
+| M1.1 | **P0** | `POST /api/v1/auth/login` | Đăng nhập, kiểm tra `Origin`/`Referer`, kiểm tra `auth_login_throttles` & `users.locked_until`, tạo `sessions` (32B token), set Cookie (`__Host-fb_session` khi `COOKIE_SECURE=true`, `fb_session` khi `COOKIE_SECURE=false` ở dev HTTP) + trả `token` & `csrf_token` | ✅ | ✅ | Băm giả nếu email lạ; khóa tạm 15m sau 5 lần sai; không dùng ngoại lệ `X-Client-Type: api`; ghi `audit_logs`. |
+| M1.2 | **P0** | `POST /api/v1/auth/logout` | Đăng xuất: đặt `sessions.revoked_at = NOW()`, xóa Cookie (`__Host-fb_session` / `fb_session` theo `COOKIE_SECURE`) | ✅ | ✅ | Bắt buộc `X-CSRF-Token` + `Origin` nếu dùng Cookie. |
 | M1.3 | **P0** | `GET /api/v1/auth/me` | Lấy thông tin user hiện tại, `csrf_token` (dẫn xuất HMAC) và danh sách quyền Page | ✅ | ✅ | Kiểm tra `is_active = TRUE`, TTL tuyệt đối & idle timeout. |
 | M1.4 | **P0** | `PATCH /api/v1/auth/password` | Đổi mật khẩu cá nhân (`current_password`, `new_password`), thu hồi toàn bộ phiên của user | ✅ | ✅ | Ghi `audit_logs`, cấp lại phiên mới cho request hiện tại. |
 | M1.5 | **P0** | `GET /api/v1/oauth/facebook/url` | Sinh URL OAuth (đọc `FB_LOGIN_MODE` / `FB_LOGIN_CONFIG_ID` từ server) + lưu `oauth_states` gắn `user_id` | ✅ | ❌ | Chỉ `admin`. Không nhận `login_mode` từ client. |
@@ -332,7 +386,7 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 | Mã | Ưu tiên | Method & Endpoint | Mô tả | `admin` | `sub_user` | Quyền theo Page / Ghi chú bảo mật |
 | :--- | :---: | :--- | :--- | :---: | :---: | :--- |
 | M7.1 | **P1** | `GET /api/v1/webhooks/facebook` | Xác minh Webhook (`hub.mode`, `hub.verify_token`, `hub.challenge`) — **trả về `hub.challenge` dạng `text/plain` thuần** (ngoại lệ duy nhất của quy tắc JSON `dry_run`) | Public (Meta) | - | Rate limit theo IP; so sánh `hub.verify_token` bằng `crypto.timingSafeEqual`. |
-| M7.2 | **P1** | `POST /api/v1/webhooks/facebook` | Xác thực `X-Hub-Signature-256` trên raw body (tách hex 64 ký tự, **decode sang Buffer 32B** rồi `timingSafeEqual`), lưu `webhook_events` (retention 30 ngày) & trả `200 OK` ngay | Public (Meta) | - | Rate limit theo IP; xử lý bất đồng bộ qua `webhook-event-process`. |
+| M7.2 | **P1** | `POST /api/v1/webhooks/facebook` | Xác thực `X-Hub-Signature-256` trên raw body (tách hex 64 ký tự, **decode sang Buffer 32B** rồi `timingSafeEqual`), lưu `webhook_events` (retention 30 ngày cho `processed`/`ignored`, 90 ngày cho `failed`) & trả `200 OK` ngay | Public (Meta) | - | Rate limit theo IP; xử lý bất đồng bộ qua `webhook-event-process`. |
 | M7.3 | **P1** | `POST /api/v1/pages/:pageId/webhook-subscribe` | Đăng ký Page nhận sự kiện Webhook qua `POST /{fb_page_id}/subscribed_apps` | ✅ | ❌ | Chỉ `admin`. Danh sách `subscribed_fields` cần đối chiếu tài liệu Meta. |
 | M7.4 | **P2** | `DELETE /api/v1/pages/:pageId/webhook-subscribe` | Hủy đăng ký Webhook của Page qua `DELETE /{fb_page_id}/subscribed_apps` | ✅ | ❌ | Chỉ `admin`. |
 | M7.5 | **P2** | `POST /api/v1/webhooks/facebook/deauthorize` | Callback khi người dùng gỡ ứng dụng trên Facebook (xác thực `signed_request` bằng `APP_SECRET`, đánh dấu `revoked` cho tài khoản & Page) | Public (Meta) | - | Cấu hình URL trên Meta App Dashboard (cần đối chiếu tài liệu Meta). |
@@ -655,7 +709,7 @@ function validatePostContentFields(
    const ListPostsQuerySchema = PaginationQuerySchema.extend({
      status: z.enum(['draft', 'scheduled', 'processing', 'completed', 'partial_failed', 'failed', 'cancelled']).optional(),
      page_id: z.string().uuid().optional(),
-     include_dry_run: StrictQueryBooleanSchema.default('true'),
+     include_dry_run: StrictQueryBooleanSchema.default('false'),
    }).strict();
    ```
 4. **`POST /api/v1/posts/:postId/publish-now` (`P0` — Bắt buộc Header `Idempotency-Key`)**

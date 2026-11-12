@@ -13,6 +13,11 @@ const DB_NAME = process.env.PGDATABASE_TEST || 'fb_automation_test';
 // Chốt chặn bắt buộc: Bộ test chỉ được chạy trên DB kết thúc bằng `_test` và không phải NODE_ENV=production
 assertTestDatabaseAllowed(DB_NAME, process.env.NODE_ENV);
 
+const HASH_A = 'a'.repeat(64);
+const HASH_B = 'b'.repeat(64);
+const HASH_C = 'c'.repeat(64);
+const HASH_D = 'd'.repeat(64);
+
 /**
  * Helper chạy SQL trên PostgreSQL test DB với ON_ERROR_STOP=1 và trả về JSON rows.
  */
@@ -58,30 +63,32 @@ test('Bảo vệ an toàn: Từ chối chạy down/test nếu tên DB không k�
   assert.match(sanitized, /password=\[REDACTED\]/);
 });
 
-test('Migration runner: chạy up -> down (002 & 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+test('Migration runner: chạy up -> down (003, 002, 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
   await runMigrations('up', { database: DB_NAME });
 
-  // Rollback 002 rồi 001
+  // Rollback lần lượt 003 -> 002 -> 001
+  const down003 = await runMigrations('down', { database: DB_NAME });
+  assert.equal(down003[0].version, '003');
   const down002 = await runMigrations('down', { database: DB_NAME });
   assert.equal(down002[0].version, '002');
   const down001 = await runMigrations('down', { database: DB_NAME });
   assert.equal(down001[0].version, '001');
 
   const afterAllDown = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterAllDown.length, 2);
-  assert.equal(afterAllDown[0].status, 'pending');
-  assert.equal(afterAllDown[1].status, 'pending');
+  assert.equal(afterAllDown.length, 3);
+  for (const m of afterAllDown) {
+    assert.equal(m.status, 'pending');
+  }
 
-  // Chạy lại up cho cả 001 và 002
+  // Chạy lại up cho cả 001, 002 và 003
   await runMigrations('up', { database: DB_NAME });
   const afterUp = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterUp.length, 2);
-  assert.equal(afterUp[0].version, '001');
-  assert.equal(afterUp[0].status, 'applied');
-  assert.equal(afterUp[0].checksum_match, true);
-  assert.equal(afterUp[1].version, '002');
-  assert.equal(afterUp[1].status, 'applied');
-  assert.equal(afterUp[1].checksum_match, true);
+  assert.equal(afterUp.length, 3);
+  for (const [idx, expectedVer] of ['001', '002', '003'].entries()) {
+    assert.equal(afterUp[idx].version, expectedVer);
+    assert.equal(afterUp[idx].status, 'applied');
+    assert.equal(afterUp[idx].checksum_match, true);
+  }
 
   const extRows = queryJson(`SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'`);
   assert.equal(extRows.length, 0, 'Không được cài đặt extension pgcrypto không cần thiết');
@@ -138,7 +145,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000101',
   '00000000-0000-0000-0000-000000000020',
   'Bai test 1',
-  'same_hash_123',
+  '${HASH_A}',
   'published',
   'idem_dry_1',
   TRUE,
@@ -152,7 +159,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000102',
   '00000000-0000-0000-0000-000000000020',
   'Bai test 2',
-  'real_hash_456',
+  '${HASH_B}',
   'published',
   'idem_real_2',
   FALSE,
@@ -167,7 +174,7 @@ SELECT json_build_object(
   'dup_check_for_dry_hash', (
     SELECT count(*) FROM post_targets
     WHERE page_id = '00000000-0000-0000-0000-000000000020'
-      AND content_hash = 'same_hash_123'
+      AND content_hash = '${HASH_A}'
       AND is_dry_run = FALSE
       AND status NOT IN ('cancelled', 'failed', 'draft')
   ),
@@ -244,7 +251,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000100',
   '00000000-0000-0000-0000-000000000020',
   'Hello',
-  'hash_1',
+  '${HASH_A}',
   'published',
   'idem_1',
   FALSE,
@@ -338,7 +345,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000100',
   '00000000-0000-0000-0000-000000000020',
   'Hello',
-  'hash_1',
+  '${HASH_A}',
   'published',
   'idem_fail_null_fb_id',
   FALSE,
@@ -360,7 +367,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000100',
   '00000000-0000-0000-0000-000000000020',
   'Hello',
-  'hash_1',
+  '${HASH_A}',
   'published',
   'idem_fail_blank_fb_id',
   FALSE,
@@ -382,7 +389,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000100',
   '00000000-0000-0000-0000-000000000020',
   'Hello',
-  'hash_1',
+  '${HASH_A}',
   'published',
   'idem_fail_dry_with_fb_id',
   TRUE,
@@ -404,7 +411,7 @@ INSERT INTO post_targets (
   '00000000-0000-0000-0000-000000000100',
   '00000000-0000-0000-0000-000000000020',
   'Hello',
-  'hash_1',
+  '${HASH_A}',
   'scheduled',
   'idem_valid_1',
   FALSE,
@@ -420,68 +427,123 @@ ROLLBACK;
   );
 });
 
-test('Migration 002: Bảng sessions (token_hash 32-byte), khóa tạm users, và bảng idempotency_keys hoạt động đúng ràng buộc', () => {
-  // Kiểm tra insert hợp lệ vào sessions và idempotency_keys
-  assert.doesNotThrow(() =>
-    execSqlBlock(`
-BEGIN;
-INSERT INTO users (id, email, password_hash, full_name, role, failed_login_attempts, locked_until)
-VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin', 5, NOW() + INTERVAL '15 minutes');
+test('Migration 002 & 003: Bảng sessions, auth_login_throttles, idempotency_keys, UNIQUE(post_id,page_id,is_dry_run), default false permissions & CHECKs hoạt động đúng', () => {
+  // 1. Kiểm tra index sessions: đã bỏ idx_sessions_active_token, có idx_sessions_expires_at và idx_sessions_active_user
+  const sessionIdx = queryJson(`
+    SELECT indexname FROM pg_indexes
+    WHERE schemaname = 'public' AND tablename = 'sessions'
+    ORDER BY indexname ASC
+  `).map((r) => r.indexname);
 
-INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at, ip, user_agent)
-VALUES (
-  '00000000-0000-0000-0000-000000000001',
-  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-  'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
-  NOW() + INTERVAL '8 hours',
-  '127.0.0.1',
-  'NodeTest/1.0'
-);
+  assert.equal(sessionIdx.includes('idx_sessions_active_token'), false);
+  assert.equal(sessionIdx.includes('idx_sessions_expires_at'), true);
+  assert.equal(sessionIdx.includes('idx_sessions_active_user'), true);
+
+  // 2. Kiểm tra email chữ hoa bị chặn bởi chk_users_email_lowercase
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (email, password_hash, full_name, role)
+VALUES ('AdminUpper@Test.Local', 'hash', 'Admin', 'admin');
+COMMIT;
+`),
+    /violates check constraint "chk_users_email_lowercase"/
+  );
+
+  // 3. Kiểm tra idempotency_keys: chặn status_code = 500 hoặc cặp (status_code, response_body) lệch NULL
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
 
 INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, response_body, status_code, expires_at)
-VALUES (
-  'k_hash_001',
-  '00000000-0000-0000-0000-000000000001',
-  'POST /api/v1/posts',
-  'req_hash_001',
-  '{"ok":true,"dry_run":true}'::jsonb,
-  201,
-  NOW() + INTERVAL '24 hours'
+VALUES ('${HASH_A}', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', '${HASH_B}', '{"error":"500"}'::jsonb, 500, NOW() + INTERVAL '1 hour');
+COMMIT;
+`),
+    /violates check constraint "chk_idempotency_response_status_pair"/
+  );
+
+  // 4. Kiểm tra:
+  // - user_page_permissions mặc định cả 4 cờ là FALSE
+  // - recurring_schedules.is_dry_run mặc định TRUE
+  // - post_targets cho phép 1 dòng dry-run (TRUE) và 1 dòng đăng thật (FALSE) cho cùng (post_id, page_id)
+  const out = execFileSync(
+    'psql',
+    ['-d', DB_NAME, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1'],
+    {
+      encoding: 'utf8',
+      input: `
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES
+  ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin'),
+  ('00000000-0000-0000-0000-000000000002', 'sub@test.local', 'hash', 'Sub', 'sub_user');
+
+INSERT INTO fb_connected_accounts (
+  id, fb_user_id, connected_by_user_id, encrypted_user_token, encryption_key_id, encryption_iv, encryption_auth_tag
+) VALUES (
+  '00000000-0000-0000-0000-000000000010', 'fb_u_1', '00000000-0000-0000-0000-000000000001', 'enc', 'k1', 'iv', 'tag'
 );
+
+INSERT INTO fb_pages (
+  id, connected_account_id, fb_page_id, page_name, encrypted_page_token, encryption_key_id, encryption_iv, encryption_auth_tag
+) VALUES (
+  '00000000-0000-0000-0000-000000000020', '00000000-0000-0000-0000-000000000010', 'page_100', 'Test Page', 'enc', 'k1', 'iv', 'tag'
+);
+
+INSERT INTO user_page_permissions (user_id, page_id)
+VALUES ('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000020');
+
+INSERT INTO recurring_schedules (id, created_by, title, post_type, base_message, frequency, time_of_day)
+VALUES ('00000000-0000-0000-0000-000000000050', '00000000-0000-0000-0000-000000000001', 'Daily Morning', 'text', 'Chao buoi sang', 'daily', '08:00:00');
+
+INSERT INTO posts (id, author_id, post_type, base_message, status)
+VALUES ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000001', 'text', 'Hello', 'completed');
+
+-- Cùng (post_id, page_id) nhưng 1 dòng is_dry_run = TRUE và 1 dòng is_dry_run = FALSE -> không đụng UNIQUE
+INSERT INTO post_targets (
+  post_id, page_id, rendered_message, content_hash, status, idempotency_key, is_dry_run, fb_post_id
+) VALUES
+  ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_C}', 'published', 'idem_dry_same_post', TRUE, NULL),
+  ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_D}', 'published', 'idem_real_same_post', FALSE, 'page_100_post_real');
+
+-- Kiểm tra sessions không cần lưu csrf_token_hash thô và auth_login_throttles
+INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at, ip, user_agent)
+VALUES ('00000000-0000-0000-0000-000000000001', '${HASH_A}', NULL, NOW() + INTERVAL '8 hours', '127.0.0.1', 'Mozilla/5.0');
+
+INSERT INTO auth_login_throttles (bucket_key, attempt_count, window_expires_at)
+VALUES ('ip_email:127.0.0.1:${HASH_B}', 1, NOW() + INTERVAL '15 minutes');
+
+SELECT json_build_object(
+  'perm', (
+    SELECT json_build_object(
+      'c', can_create_post,
+      's', can_schedule_post,
+      'p', can_publish_now,
+      'i', can_view_insights
+    )
+    FROM user_page_permissions
+    WHERE user_id = '00000000-0000-0000-0000-000000000002'
+  ),
+  'recurring_dry_run', (
+    SELECT is_dry_run FROM recurring_schedules WHERE id = '00000000-0000-0000-0000-000000000050'
+  ),
+  'targets_count', (
+    SELECT count(*) FROM post_targets WHERE post_id = '00000000-0000-0000-0000-000000000100'
+  )
+);
+
 ROLLBACK;
-`)
-  );
+`,
+    }
+  ).trim();
 
-  // Kiểm tra trùng khóa (user_id, endpoint, key_hash) bị chặn bởi PRIMARY KEY
-  assert.throws(
-    () =>
-      execSqlBlock(`
-BEGIN;
-INSERT INTO users (id, email, password_hash, full_name, role)
-VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
-
-INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, status_code, expires_at)
-VALUES ('k_dup', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', 'req_1', 201, NOW() + INTERVAL '1 hour');
-
-INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, status_code, expires_at)
-VALUES ('k_dup', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', 'req_2_different', 201, NOW() + INTERVAL '1 hour');
-COMMIT;
-`),
-    /duplicate key value violates unique constraint "idempotency_keys_pkey"/
-  );
-
-  // Kiểm tra CHECK expires_at > created_at trên bảng sessions
-  assert.throws(
-    () =>
-      execSqlBlock(`
-BEGIN;
-INSERT INTO users (id, email, password_hash, full_name, role)
-VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
-
-INSERT INTO sessions (user_id, token_hash, csrf_token_hash, created_at, expires_at)
-VALUES ('00000000-0000-0000-0000-000000000001', 'hash_a', 'csrf_a', NOW(), NOW() - INTERVAL '1 minute');
-COMMIT;
-`),
-    /violates check constraint "chk_sessions_expires_after_created"/
-  );
+  const jsonLine = out.split('\n').find((line) => line.startsWith('{'));
+  const parsed = JSON.parse(jsonLine);
+  assert.deepEqual(parsed.perm, { c: false, s: false, p: false, i: false });
+  assert.equal(parsed.recurring_dry_run, true);
+  assert.equal(parsed.targets_count, 2);
 });

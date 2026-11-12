@@ -50,14 +50,14 @@ Hệ thống thiết kế theo mô hình **Modular Monolith \+ Background Worker
 +-----------------------------------------------------------------------------------+
 |                        CLIENT / NGƯỜI DÙNG (Admin & Sub-users)                    |
 +-----------------------------------------+-----------------------------------------+
-                                          | HTTPS (REST API / JWT Auth)
+                                          | HTTPS (Cookie __Host- + CSRF / Bearer 32B)
                                           v
 +-----------------------------------------------------------------------------------+
 |                          EXPRESS API SERVER (Node.js ESM)                         |
 |                                                                                   |
 |  +-----------------------+  +-----------------------+  +-----------------------+  |
 |  | 1. Auth & RBAC Layer  |  | 2. Input Validation   |  | 3. Audit & Masking    |  |
-|  | - JWT Auth            |  | - Zod / Joi Schemas   |  | - Log theo User/Page  |  |
+|  | - Opaque Session (32B)|  | - Zod Strict Schemas  |  | - Log theo User/Page  |  |
 |  | - Admin vs Sub-user   |  | - Chống trùng nội dung|  | - Cấm log URL/header  |  |
 |  |   Page Guard          |  | - Upload Local / URL  |  |   chứa token/secret   |  |
 |  +-----------------------+  +-----------------------+  +-----------------------+  |
@@ -66,19 +66,20 @@ Hệ thống thiết kế theo mô hình **Modular Monolith \+ Background Worker
 |  |                           CORE DOMAIN MODULES                               |  |
 |  | - OAuth & Page Sync (+ Reauth)   - Post, Media Upload & Schedule (CRUD)     |  |
 |  | - Bulk Dispatch & Variants       - Insights Collector                       |  |
-|  | - Webhook Receiver (Raw Body + Check Length + HMAC-SHA256 timingSafeEqual)  |  |
+|  | - Webhook Receiver (Raw Body + Decode Hex + HMAC-SHA256 timingSafeEqual)    |  |
 |  +-----------------------------------------------------------------------------+  |
 +-------------------+-------------------------------------------+-------------------+
                     | Cùng DB Transaction                       |
                     v                                           v
 +---------------------------------------+   +---------------------------------------+
 |      POSTGRESQL DATABASE              |   |    PG-BOSS@12.38.2 (Trên PostgreSQL)  |
-| - users, user_page_permissions        |   | - page-sync-check (Cron 6h)           |
-| - fb_connected_accounts (AES-256-GCM  |   | - post-publish-page                   |
-|   + key_id + iv + auth_tag)           |   | - stuck-publishing-reconcile (Cron 5m)|
+| - users, sessions, user_page_perms    |   | - page-sync-check (Cron 6h)           |
+| - idempotency_keys, login_throttles   |   | - post-publish-page (singletonKey)    |
+| - fb_connected_accounts (AES-256-GCM) |   | - stuck-publishing-reconcile (Cron 5m)|
 | - fb_pages (AES-256-GCM + key_id)     |   | - recurring-schedule-tick (Cron 1m)   |
 | - posts, post_media, post_targets     |   | - page-insights-collect               |
 | - post_insights_history, audit_logs   |   | - webhook-event-process               |
+| - oauth_states, webhook_events        |   | - cleanup-expired (Cron 1h)           |
 +---------------------------------------+   +-------------------+-------------------+
                     ^                                           | Poll (SKIP LOCKED)
                     | Cập nhật trạng thái & đối soát            v
@@ -122,11 +123,12 @@ Tuân thủ [Login Security](https://developers.facebook.com/documentation/faceb
   * Mỗi token (`<USER_TOKEN>`, `<PAGE_TOKEN>`) khi lưu vào DB đều đi kèm **`encryption_key_id`** (ví dụ `key_v1`), `iv` ngẫu nhiên (12 bytes) và `auth_tag` (16 bytes). Thiết kế này cho phép xoay vòng khóa mã hóa (Key Rotation) trong `.env` (`ENCRYPTION_KEYS_JSON`) mà vẫn giải mã được các token cũ đang lưu.
 
 ```
-[Admin] ---> Bấm "Kết nối Facebook" (GET /api/oauth/facebook/url)
-  |           (Hỗ trợ `scope` chuẩn hoặc `config_id` theo FB_LOGIN_MODE)
+[Admin] ---> Bấm "Kết nối Facebook" (GET /api/v1/oauth/facebook/url)
+  |           (Đọc chế độ từ cấu hình server FB_LOGIN_MODE / FB_LOGIN_CONFIG_ID, không nhận từ client)
   v
-[Facebook OAuth] ---> Trả về `code` + `state` (kiểm tra `state` chống CSRF)
-  |
+[Facebook OAuth] ---> Redirect về GET /api/v1/oauth/facebook/callback
+  |                   + Nhánh lỗi (error / error_code / error_reason): consume state, ghi audit_logs & trả lỗi rõ ràng
+  |                   + Nhánh thành công (`code` + `state`): consume `state` nguyên tử gắn đúng `user_id` của phiên Admin
   v
 [OAuth Service]
   |-- 1. POST /oauth/access_token (body: client_id=<APP_ID>, client_secret=<APP_SECRET>, code=...)
@@ -147,59 +149,76 @@ Tuân thủ [Login Security](https://developers.facebook.com/documentation/faceb
   |     3. Admin bấm "Kết nối lại Facebook" -> thực hiện lại luồng OAuth ở trên -> cập nhật
   |        `<USER_TOKEN>` mới -> tự động gọi `syncAllPages()` làm mới toàn bộ `<PAGE_TOKEN>`
   |        -> Khôi phục `token_status = 'valid'` (riêng các Page đang bị khóa do lỗi `368` vẫn
-  |        giữ nguyên trạng thái paused để Admin tự kiểm tra và mở lại thủ công).
+  |        giữ nguyên trạng thái paused để Admin tự kiểm tra và mở lại thủ công qua `/resume`).
 ```
 
 ## **4.2. Luồng 2: Vòng đời Bài đăng, Đa phương tiện (Local File trước, URL sau) & Chống trùng lặp**
 
-* **Nguồn Media:** Hỗ trợ ưu tiên upload file ảnh/video trực tiếp từ máy lên server (`POST /api/media/upload` dùng `multer`, kiểm tra định dạng/dung lượng), sau đó lưu đường dẫn file local để Worker đọc stream đẩy lên Facebook; đồng thời hỗ trợ truyền URL file có sẵn.  
-* **Chống trùng lặp nội dung (`content_hash`):** Chuẩn hóa text \+ danh sách media/link, băm SHA-256. Nếu cùng `page_id` đã có bài `scheduled`/`publishing`/`published` trùng `content_hash` trong cửa sổ thời gian cấu hình \-\> chặn ngay khi tạo/lên lịch.  
-* **Luồng gọi Graph API (khi `DRY_RUN=false`, luôn dùng Header `Authorization: Bearer <PAGE_TOKEN>` \+ `appsecret_proof`):**  
+* **Nguồn Media:** Hỗ trợ ưu tiên upload file ảnh/video trực tiếp từ máy lên server (`POST /api/v1/media/upload` dùng `multer`, chạy sau middleware Auth/CSRF/Rate-Limit, kiểm tra magic bytes/dung lượng, lưu đường dẫn tương đối ngoài thư mục `public`), sau đó Worker đọc stream đẩy lên Facebook; đồng thời hỗ trợ bổ sung URL (`POST /api/v1/media/from-url` có chống SSRF, chặn IP nội bộ sau DNS resolve, tắt redirect, giới hạn dung lượng/timeout và kiểm tra magic bytes).  
+* **Chống trùng lặp nội dung (`content_hash`):** Chuẩn hóa text \+ danh sách media/link, băm SHA-256 (64 ký tự hex). Khi kiểm tra và tạo target cho một Page, hệ thống lấy khóa `pg_advisory_xact_lock(hashtext(page_id::text || ':' || content_hash))` trong transaction để chống race condition hai request song song tạo trùng nội dung trên cùng Page.  
+* **Luồng gọi Graph API (khi `effective_dry_run = false`, luôn dùng Header `Authorization: Bearer <PAGE_TOKEN>` \+ `appsecret_proof`):**  
   1. Text / Link: `POST /{page-id}/feed` ([Pages API Posts](https://developers.facebook.com/documentation/pages-api/posts)).  
   2. 1 Ảnh: `POST /{page-id}/photos` (multipart file stream từ file local hoặc `url`).  
   3. Nhiều Ảnh: Upload từng ảnh với `published=false` lấy `media_fbid`, sau đó `POST /{page-id}/feed` kèm `attached_media`.  
-  4. Video: `POST https://graph.facebook.com/<GRAPH_API_VERSION>/{page-id}/videos` ([Manage a Page](https://developers.facebook.com/documentation/pages-api/manage-pages)).
+  4. Video: `POST https://graph-video.facebook.com/<GRAPH_API_VERSION>/{page-id}/videos` ([Manage a Page](https://developers.facebook.com/documentation/pages-api/manage-pages)).
 
 ## **4.3. Luồng 3: Lên lịch (Internal Queue, Native `scheduled_publish_time` & Hủy/Sửa bài hẹn)**
 
-* **Múi giờ:** Người dùng nhập giờ theo `Asia/Ho_Chi_Minh` (UTC+7), hệ thống quy đổi sang UTC (`TIMESTAMPTZ`) khi lưu DB và kiểm tra `allowed_time_windows` của Page.  
+* **Múi giờ:** Người dùng nhập giờ theo `Asia/Ho_Chi_Minh` (UTC+7), hệ thống quy đổi sang UTC (`TIMESTAMPTZ`) khi lưu DB và kiểm tra `allowed_time_windows` của Page (hỗ trợ cả khung giờ qua đêm như `22:00 -> 02:00`).  
 * **Hai chế độ lên lịch:**  
-  * **Chế độ A — Internal Queue Scheduler (Mặc định):** Lưu `post_targets` ở trạng thái `scheduled` và đẩy job vào `pg-boss` với `startAfter`. Dùng cho đăng ngay, hẹn giờ linh hoạt, lặp lại hằng ngày/tuần (qua cron `recurring-schedule-tick`), và đăng hàng loạt có giãn cách.  
-  * **Chế độ B — Facebook Native `scheduled_publish_time` (Tùy chọn):** Gửi ngay lên Facebook với `published=false` và `scheduled_publish_time=<unix_ts>` (trong khoảng 10 phút đến 30 ngày), lưu lại `fb_post_id` trả về và trạng thái `scheduled_on_fb`.  
+  * **Chế độ A — Internal Queue Scheduler (Mặc định):** Lưu `post_targets` ở trạng thái `scheduled` và đẩy job vào `pg-boss` với `startAfter` và `singletonKey = target_id`. Dùng cho đăng ngay, hẹn giờ linh hoạt, lặp lại hằng ngày/tuần (qua cron `recurring-schedule-tick`), và đăng hàng loạt có giãn cách.  
+  * **Chế độ B — Facebook Native `scheduled_publish_time` (Tùy chọn):** Gửi lên Facebook với `published=false` và `scheduled_publish_time=<unix_ts>` (trong khoảng 10 phút đến 30 ngày), lưu lại `fb_post_id` trả về và trạng thái `scheduled_on_fb`. Các bài `scheduled_on_fb` được tính vào quota ngày tương ứng với ngày `fb_scheduled_publish_time` (theo `Asia/Ho_Chi_Minh`), và được chuyển sang `published` thông qua sự kiện Webhook `feed` hoặc job đối soát định kỳ khi thời điểm `fb_scheduled_publish_time <= NOW()`.  
 * **Luồng Hủy / Sửa bài hẹn bằng Facebook:**  
   * Theo tài liệu [Open Graph Page Scheduled Posts](https://developers.facebook.com/docs/graph-api/reference/page/scheduled_posts/), edge `/{page-id}/scheduled_posts` chỉ hỗ trợ `GET` (không hỗ trợ `POST`/`DELETE` trực tiếp trên edge này).  
   * Do đó, để **sửa** hoặc **hủy** một bài đã hẹn lên Facebook (`fb_post_id` đã tồn tại):  
     * **Sửa bài hẹn (nội dung hoặc thời gian hẹn mới):** Hệ thống gọi `POST /{fb_post_id}` kèm `message` mới hoặc `scheduled_publish_time` mới, sau đó cập nhật DB `post_targets`.  
-    * **Hủy/Xóa bài hẹn:** Hệ thống gọi `DELETE /{fb_post_id}`, kiểm tra `{ success: true }`, sau đó chuyển `post_targets.status = 'cancelled'` (hoặc quay về `draft`) và xóa `fb_post_id`.
+    * **Hủy/Xóa bài hẹn:** Hệ thống gọi `DELETE /{fb_post_id}`, kiểm tra `{ success: true }`, sau đó chuyển `post_targets.status = 'cancelled'` và xóa `fb_post_id` (lưu lịch sử vào `audit_logs`).
 
 ## **4.4. Luồng 4: Đăng Hàng loạt (Bulk Publishing), Giãn cách & Biến thể Nội dung**
 
-* Một bài đăng hàng loạt lên nhiều Page hoặc Nhóm Page sẽ được tách thành **1 bản ghi `post_targets` \+ 1 job `pg-boss` độc lập cho mỗi Page** trong cùng DB transaction.  
+* Một bài đăng hàng loạt lên nhiều Page hoặc Nhóm Page (tối đa 50 Pages duy nhất/lần) sẽ kiểm tra trước toàn bộ Page đích phải đang `status = 'active'`, `token_status IN ('valid', 'expiring_soon')`, `is_auto_post_enabled = TRUE`, và có đủ Page task yêu cầu (`CREATE_CONTENT` / `MANAGE` — cần đối chiếu tài liệu Meta). Nếu bất kỳ Page nào trong danh sách không hợp lệ hoặc không đủ quyền ở thời điểm nhận request, API trả lỗi nguyên tử (**All-or-Nothing ở bước tiếp nhận/xếp hàng**). Sau khi đã xếp hàng thành công thành **1 bản ghi `post_targets` \+ 1 job `pg-boss` độc lập cho mỗi Page** trong cùng DB transaction, quá trình thực thi ở Worker là **hoàn thành từng phần (Partial Completion)**: lỗi ở Page A chỉ retry job của Page A, bài gốc `posts.status` tổng hợp thành `completed` / `partial_failed` / `failed`.  
 * Hỗ trợ biến thể nội dung riêng cho từng Page (`page_variants`) hoặc biến mẫu (`{page_name}`, `{hotline}`, `{hashtag}`) để tạo nội dung khác nhau và tránh trùng lặp.  
-* Áp dụng giãn cách giữa các Page (`run_at = base_time + index * stagger_delay_sec + jitter`) để phân tải lời gọi API. Lỗi ở Page A chỉ retry job của Page A, không ảnh hưởng các Page khác.
+* Áp dụng giãn cách giữa các Page (`run_at = base_time + index * stagger_delay_sec + jitter`) để phân tải lời gọi API.
 
-## **4.5. Luồng 5: Worker, Idempotency, Phân loại Lỗi (`80001`, `368`, `190`) & Đối soát Bài kẹt (`stuck-publishing-reconcile`)**
+## **4.5. Luồng 5: Worker, Idempotency, Lease/Heartbeat, Phân loại Lỗi (`80001`, `368`, `190`) & Đối soát Bài kẹt**
 
 ```
-[Worker nhận Job `post-publish-page`]
+[Worker nhận Job `post-publish-page` (singletonKey = target_id)]
   |
-  |-- Bước 1: Khóa trạng thái nguyên tử (Atomic State Lock)
+  |-- Bước 0: Kiểm tra cờ `needs_reconcile` (sau lỗi mơ hồ: timeout / đứt kết nối / 5xx)
+  |     Nếu `needs_reconcile == true`: BẮT BUỘC gọi đối soát `/published_posts` (hoặc `/scheduled_posts`)
+  |     trước khi retry. Nếu bài đã lên Facebook -> cập nhật `fb_post_id`, `status = 'published'`, dừng ngay!
+  |
+  |-- Bước 1: Kiểm tra Page Flag, Khung giờ (`allowed_time_windows`) & Quota (Khóa `FOR UPDATE` dòng Page)
+  |     + Trong DB transaction: `SELECT ... FROM fb_pages WHERE id = :page_id FOR UPDATE`
+  |     + Nếu `is_auto_post_enabled == false` hoặc `status != 'active'` -> Huỷ job (`cancelled`).
+  |     + Kiểm tra giờ hiện tại (theo `Asia/Ho_Chi_Minh`) có nằm trong `allowed_time_windows` của Page không.
+  |     + Đếm số bài trong ngày (`Asia/Ho_Chi_Minh`) gồm cả `status = 'published'` VÀ `status IN ('publishing', 'scheduled_on_fb')`
+  |       với `is_dry_run = FALSE`, đồng thời kiểm tra `min_interval_seconds` và `buc_cooldown_until`.
+  |     + Nếu ngoài khung giờ hoặc chạm quota/cooldown -> Dời `scheduled_for` sang khung giờ hợp lệ kế tiếp
+  |       (KHÔNG tăng `attempt_count`), đẩy lại job với `startAfter` mới rồi kết thúc.
+  |
+  |-- Bước 2: Khóa trạng thái nguyên tử kèm Lease & Tính `effective_dry_run`
+  |     effective_dry_run = (SERVER_DRY_RUN == true) || (target.is_dry_run == true)
   |     UPDATE post_targets
-  |     SET status = 'publishing', attempt_count = attempt_count + 1, updated_at = NOW()
+  |     SET status = 'publishing',
+  |         is_dry_run = :effective_dry_run, -- Chuyển TRUE -> FALSE chỉ diễn ra tường minh tại câu UPDATE khóa này
+  |         attempt_count = attempt_count + 1,
+  |         publishing_started_at = NOW(),
+  |         publishing_heartbeat_at = NOW(),
+  |         publishing_lease_expires_at = NOW() + INTERVAL '5 minutes',
+  |         updated_at = NOW()
   |     WHERE id = :target_id AND status IN ('scheduled', 'failed_retryable')
   |       AND fb_post_id IS NULL;
   |     -> Nếu rowCount == 0: Dừng ngay để giảm thiểu tối đa nguy cơ đăng trùng.
-  |
-  |-- Bước 2: Kiểm tra Page Flag & Quota ngày
-  |     + Nếu `is_auto_post_enabled == false` -> Huỷ job (`cancelled`).
-  |     + Nếu đạt `max_posts_per_day` (theo ngày `Asia/Ho_Chi_Minh`) -> Dời sang khung giờ ngày kế tiếp.
+  |     -> Trong khi upload media/video dài, Worker định kỳ gia hạn `publishing_heartbeat_at` và `publishing_lease_expires_at`.
   |
   |-- Bước 3: Thực thi (Dry-Run hoặc Gọi Graph API với Header Authorization + appsecret_proof)
   |
   |-- Bước 4: Phân loại Lỗi Graph API (Error Classifier)
         |
         +---> [LỖI 190 (Mọi subcode) — Token hết hạn / mất quyền]
-        |     - KHÔNG retry. Đánh dấu `failed` (`TOKEN_EXPIRED`).
+        |     - KHÔNG retry. Đánh dấu `failed` (`TOKEN_EXPIRED_190`).
         |     - Đặt `fb_pages.token_status = 'reauth_required'`, tạo cảnh báo cho Admin chạy Reauth.
         |
         +---> [LỖI 368 — Nội dung/Hành động bị Meta đánh dấu lạm dụng hoặc tạm chặn]
@@ -214,42 +233,49 @@ Tuân thủ [Login Security](https://developers.facebook.com/documentation/faceb
         +---> [LỖI RATE LIMIT / BUC: Mã `80001`, `4`, `17`, `32`, `613`, HTTP 429]
         |     ([Graph API Error 80001](https://developers.facebook.com/docs/graph-api/reference/user/accounts/))
         |     - Đọc header `X-Business-Use-Case-Usage` / `X-App-Usage` lấy thời gian hồi (`estimated_time_to_regain_access`).
-        |     - Đặt trạng thái `failed_retryable` (`RATE_LIMIT_BUC_80001`) và retry theo cooldown/exponential backoff.
+        |     - Đặt trạng thái `failed_retryable` (`RATE_LIMIT_OR_BUC`) và retry theo cooldown/exponential backoff.
         |
-        +---> [LỖI TẠM THỜI: Mạng, Timeout, HTTP 5xx, Meta Code 1, 2]
+        +---> [LỖI TẠM THỜI / MƠ HỒ: Mạng, Timeout, HTTP 5xx, Meta Code 1, 2]
+              - Nếu lỗi xảy ra sau khi request HTTP đã gửi đi (timeout, socket hang up, 502/503/504):
+                đặt `needs_reconcile = TRUE` để lần retry kế tiếp bắt buộc đối soát trước khi gọi lại POST.
               - Retry theo Exponential Backoff + Jitter (1m -> 5m -> 15m -> 45m).
 ```
 
 ### **Cơ chế Job Quét Bài Kẹt (`stuck-publishing-reconcile`) & Đối soát Worker Sập**
 
-* **Vấn đề xử lý:** Nếu Worker bị sập đột ngột (crash, OOM, mất điện) ngay sau khi chuyển bản ghi sang `publishing` — đặc biệt là khi lệnh `POST` đã gửi tới Facebook thành công nhưng Worker chưa kịp lưu `fb_post_id` vào PostgreSQL — thì bài đăng sẽ bị kẹt vĩnh viễn ở `publishing`.  
+* **Vấn đề xử lý:** Nếu Worker bị sập đột ngột (crash, OOM, mất điện) ngay sau khi chuyển bản ghi sang `publishing` — đặc biệt là khi lệnh `POST` đã gửi tới Facebook thành công nhưng Worker chưa kịp lưu `fb_post_id` vào PostgreSQL — thì bài đăng sẽ bị kẹt ở `publishing`.  
 * **Giải pháp:**  
   * Cron job **`stuck-publishing-reconcile` chạy định kỳ mỗi 5 phút** trên `pg-boss`.  
-  * Quét tất cả bản ghi `post_targets` có `status = 'publishing'` và `updated_at < NOW() - INTERVAL '5 minutes'`.  
-  * Với mỗi bản ghi bị kẹt, Worker đối soát gọi `GET /{page-id}/published_posts?fields=id,message,created_time,permalink_url&limit=10` (và `GET /{page-id}/scheduled_posts?fields=id,message,created_time,scheduled_publish_time&limit=10` nếu là luồng hẹn giờ qua Facebook).  
-  * **So khớp gần đúng (Heuristic / Best-effort matching):** Đối chiếu `message` đã chuẩn hóa (hoặc đoạn đầu nội dung) kết hợp kiểm tra `created_time` nằm trong khoảng thời gian job bắt đầu chạy (`[started_at - 2m, now]`). *(Lưu ý: do API có thể thay đổi định dạng xuống dòng/link rút gọn, phép so khớp này mang tính gần đúng chứ không khẳng định tuyệt đối).*  
-    * **Nếu tìm thấy bài khớp:** Cập nhật `fb_post_id`, chuyển trạng thái sang `published` (hoặc `scheduled_on_fb`), ghi log đối soát thành công.  
-    * **Nếu không tìm thấy:** Chuyển trạng thái về `failed_retryable` (nếu còn lượt retry) để đẩy lại vào hàng đợi, hoặc chuyển sang `failed` kèm cảnh báo để Admin kiểm tra thủ công.
+  * Quét tất cả bản ghi `post_targets` có `status = 'publishing'` và `publishing_lease_expires_at < NOW()` (hoặc `updated_at < NOW() - INTERVAL '5 minutes'`).  
+  * Với mỗi bản ghi bị kẹt (nếu `is_dry_run = FALSE`), Worker đối soát gọi `GET /{page-id}/published_posts?fields=id,message,created_time,permalink_url&limit=10` (và `GET /{page-id}/scheduled_posts?fields=id,message,created_time,scheduled_publish_time&limit=10` nếu là luồng hẹn giờ qua Facebook).  
+  * **So khớp gần đúng (Heuristic / Best-effort matching):** Đối chiếu `message` đã chuẩn hóa (hoặc đoạn đầu nội dung) kết hợp kiểm tra `created_time` nằm trong khoảng thời gian job bắt đầu chạy (`[publishing_started_at - 2m, now]`). *(Lưu ý: do API có thể thay đổi định dạng xuống dòng/link rút gọn, phép so khớp này mang tính gần đúng chứ không khẳng định tuyệt đối).*  
+    * **Nếu tìm thấy bài khớp:** Cập nhật `fb_post_id`, `needs_reconcile = FALSE`, chuyển trạng thái sang `published` (hoặc `scheduled_on_fb`), ghi log đối soát thành công.  
+    * **Nếu không tìm thấy:** Chuyển trạng thái về `failed_retryable` kèm `needs_reconcile = FALSE` (nếu còn lượt retry) để đẩy lại vào hàng đợi, hoặc chuyển sang `failed` kèm cảnh báo để Admin kiểm tra thủ công.
 
 ## **4.6. Luồng 6: Thu thập Thống kê (`post_insights_history`), Webhook (`X-Hub-Signature-256`) & RBAC**
 
-* **Thu thập Thống kê:** Cron job lấy `reactions.summary(total_count)`, `comments.summary(total_count)`, `shares` trên Post node và `post_impressions_unique` trên `/{fb_post_id}/insights` (có fallback an toàn nếu metric bị deprecated), lưu snapshot theo thời gian vào `post_insights_history`.  
-* **Bảo mật Webhook (`POST /api/webhooks/facebook`):**  
-  * Dùng middleware giữ nguyên `req.rawBody` (Buffer byte gốc) trước khi parse JSON.  
-  * Lấy chữ ký từ header `X-Hub-Signature-256`. Kiểm tra bắt buộc header tồn tại và bắt đầu bằng `sha256=`.  
-  * Tính `expectedBuf = Buffer.from('sha256=' + HMAC_SHA256(req.rawBody, <APP_SECRET>), 'utf8')` và `sigBuf = Buffer.from(headerSig, 'utf8')`.  
-  * **Kiểm tra độ dài trước khi gọi `timingSafeEqual`:**
+* **Thu thập Thống kê:** Cron job lấy `reactions.summary(total_count)`, `comments.summary(total_count)`, `shares` trên Post node và các metric trong `configured_insight_metrics` trên `/{fb_post_id}/insights` (có fallback an toàn nếu metric bị deprecated — danh sách metric hợp lệ cần đối chiếu tài liệu Meta và kiểm tra trên App Dashboard), lưu snapshot theo thời gian vào `post_insights_history`.  
+* **Bảo mật Webhook (`GET` & `POST /api/v1/webhooks/facebook`):**  
+  * Áp dụng giới hạn tần suất (Rate Limit) theo IP cho endpoint Webhook.  
+  * `GET /api/v1/webhooks/facebook`: Xác minh `hub.verify_token` bằng `timingSafeEqual` và trả về `hub.challenge` dạng **text thuần (`text/plain`)** theo yêu cầu bắt buộc của Meta (ngoại lệ duy nhất không bọc JSON `dry_run`).  
+  * `POST /api/v1/webhooks/facebook`: Dùng middleware giữ nguyên `req.rawBody` (Buffer byte gốc, giới hạn kích thước tối đa 1 MB) trước khi parse JSON.  
+  * Lấy chữ ký từ header `X-Hub-Signature-256`. Kiểm tra bắt buộc header khớp định dạng `^sha256=([0-9a-fA-F]{64})$`, tách phần hex 64 ký tự và **decode từ hex sang Buffer 32 bytes** trước khi so sánh với digest 32 bytes của HMAC-SHA256:
 
 ```js
+const match = /^sha256=([0-9a-fA-F]{64})$/.exec(headerSig || '');
+if (!match) {
+  return res.status(401).json({ ok: false, dry_run: isDryRun, error: { code: 'INVALID_WEBHOOK_SIGNATURE' } });
+}
+const sigBuf = Buffer.from(match[1], 'hex'); // 32 bytes
+const expectedBuf = crypto.createHmac('sha256', appSecret).update(req.rawBody).digest(); // 32 bytes
 if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-  return res.status(401).json({ error: 'Invalid webhook signature' });
+  return res.status(401).json({ ok: false, dry_run: isDryRun, error: { code: 'INVALID_WEBHOOK_SIGNATURE' } });
 }
 ```
 
-  * Điều này đảm bảo `crypto.timingSafeEqual` không bao giờ ném `RangeError` khi header bị giả mạo sai độ dài.  
-  * Lưu `webhook_events` (dedup), đẩy vào queue `webhook-event-process` và trả về `200 OK` ngay.  
+  * Lưu `webhook_events` (dedup qua `delivery_hash`, có hạn lưu trữ `expires_at = NOW() + 30 days` được dọn dẹp bởi cron job `cleanup-expired`), đẩy vào queue `webhook-event-process` và trả về `200 OK` ngay.  
 * **Phân quyền RBAC & Audit Log:**  
-  * `admin`: toàn quyền mọi Page và cấu hình hệ thống.  
-  * `sub_user`: chỉ xem và thao tác trên các Page có trong `user_page_permissions`.  
+  * `admin`: toàn quyền mọi Page và cấu hình hệ thống (nhưng bị chặn tự khóa chính mình).  
+  * `sub_user`: chỉ xem và thao tác trên các Page có trong `user_page_permissions` (mặc định mọi cờ quyền là `false` cho đến khi Admin cấp tường minh), và chỉ được sửa/xóa/đăng bài do chính mình tạo.  
   * `audit_logs`: ghi mọi thao tác theo `user_id` và `page_id`, chạy bộ lọc che toàn bộ token/secret/URL query nhạy cảm trước khi ghi.
 

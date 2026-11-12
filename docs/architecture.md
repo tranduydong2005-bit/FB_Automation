@@ -1,7 +1,7 @@
 # **\[Bước a\] Kiến trúc Tổng thể & Sơ đồ Luồng — Hệ thống Quản lý Facebook Page & Đăng bài Tự động**
 
 **Vai trò:** Senior Backend Engineer & QA Lead  
-**Phạm vi tài liệu:** Thiết kế kiến trúc tổng thể, lựa chọn công nghệ hàng đợi (`pg-boss` ghim phiên bản `12.38.1`), kiểm tra chính sách chính thức từ [Meta for Developers](https://developers.facebook.com/documentation/pages-api), và sơ đồ luồng chi tiết cho toàn bộ 8 nhóm chức năng (đã cập nhật theo review kỹ thuật).
+**Phạm vi tài liệu:** Thiết kế kiến trúc tổng thể, lựa chọn công nghệ hàng đợi (`pg-boss` ghim phiên bản `12.38.2`), kiểm tra chính sách chính thức từ [Meta for Developers](https://developers.facebook.com/documentation/pages-api), và sơ đồ luồng chi tiết cho toàn bộ 8 nhóm chức năng (đã cập nhật theo review kỹ thuật).
 
 # **1\. Kiểm tra Phiên bản Facebook Graph API & Chính sách Quyền của Meta**
 
@@ -31,11 +31,11 @@ Theo tài liệu chính thức [Facebook Pages API](https://developers.facebook.
   2. **Chế độ Development Mode & Webhook:** Theo [Features Reference](https://developers.facebook.com/documentation/development/features-reference), ở chế độ Development các quyền hoạt động với tài khoản có vai trò trong App (Admin/Developer/Tester). Phạm vi nhận sự kiện Webhook từ người dùng bên ngoài App khi chưa qua App Review **cần kiểm tra trong App Dashboard** và thử nghiệm trực tiếp trên Page thử.  
   3. **Chế độ Facebook Login:** Hệ thống hỗ trợ cấu hình qua biến môi trường `FB_LOGIN_MODE` để chạy **Facebook Login chuẩn** (truyền `scope`) hoặc [Facebook Login for Business](https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business) (truyền `config_id`).
 
-# **2\. Stack Công nghệ & Hàng đợi Job (Đã chốt `pg-boss@12.38.1`)**
+# **2\. Stack Công nghệ & Hàng đợi Job (Đã chốt `pg-boss@12.38.2`)**
 
-Theo quyết định đã chốt, hệ thống sử dụng **Node.js \+ Express \+ PostgreSQL \+ `pg-boss` (ghim phiên bản `12.38.1`)**:
+Theo quyết định đã chốt, hệ thống sử dụng **Node.js \+ Express \+ PostgreSQL \+ `pg-boss` (ghim phiên bản `12.38.2`)**:
 
-* **Ghim phiên bản & Runtime:** Sử dụng chính xác **`pg-boss@12.38.1`** ([timgit/pg-boss Releases](https://github.com/timgit/pg-boss/releases)). Lưu ý `pg-boss` v12 sử dụng chuẩn **ESM-only** (khuyến nghị Node.js 22.12+ hoặc project Node.js chạy `"type": "module"`).  
+* **Ghim phiên bản & Runtime:** Sử dụng chính xác **`pg-boss@12.38.2`** ([timgit/pg-boss Releases](https://github.com/timgit/pg-boss/releases)). Lưu ý `pg-boss` v12 sử dụng chuẩn **ESM-only** (khuyến nghị Node.js 22.12+ hoặc project Node.js chạy `"type": "module"`).  
 * **Lý do kỹ thuật:**  
   * Sử dụng cơ chế `SKIP LOCKED` ngay trên PostgreSQL ([timgit/pg-boss](https://github.com/timgit/pg-boss)), loại bỏ hoàn toàn việc phải cài đặt và vận hành thêm Redis.  
   * Cho phép cập nhật trạng thái bảng `post_targets` và đẩy job vào hàng đợi trong **cùng một database transaction (ACID)**, tránh lệch trạng thái giữa DB và Queue.  
@@ -72,7 +72,7 @@ Hệ thống thiết kế theo mô hình **Modular Monolith \+ Background Worker
                     | Cùng DB Transaction                       |
                     v                                           v
 +---------------------------------------+   +---------------------------------------+
-|      POSTGRESQL DATABASE              |   |    PG-BOSS@12.38.1 (Trên PostgreSQL)  |
+|      POSTGRESQL DATABASE              |   |    PG-BOSS@12.38.2 (Trên PostgreSQL)  |
 | - users, user_page_permissions        |   | - page-sync-check (Cron 6h)           |
 | - fb_connected_accounts (AES-256-GCM  |   | - post-publish-page                   |
 |   + key_id + iv + auth_tag)           |   | - stuck-publishing-reconcile (Cron 5m)|

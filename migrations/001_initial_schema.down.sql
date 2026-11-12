@@ -1,8 +1,7 @@
 -- =============================================================================
 -- Rollback Migration: 001_initial_schema.down.sql
+-- Lưu ý: Không dùng BEGIN/COMMIT thủ công vì công cụ migration tự bọc transaction.
 -- =============================================================================
-
-BEGIN;
 
 DROP TABLE IF EXISTS audit_logs CASCADE;
 DROP TABLE IF EXISTS system_alerts CASCADE;
@@ -22,5 +21,3 @@ DROP TABLE IF EXISTS oauth_states CASCADE;
 DROP TABLE IF EXISTS users CASCADE;
 
 DROP FUNCTION IF EXISTS set_updated_at_timestamp() CASCADE;
-
-COMMIT;

@@ -1,44 +1,56 @@
 # [Bước b] Thiết kế Schema Database (PostgreSQL Migration) & Giải thích
 
-Tài liệu này mô tả chi tiết schema cơ sở dữ liệu PostgreSQL (đã kiểm thử thực tế trên PostgreSQL 17 tại database `fb_automation`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md).
+Tài liệu này mô tả chi tiết schema cơ sở dữ liệu PostgreSQL (đã kiểm thử thực tế trên PostgreSQL 17 tại database `fb_automation`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và đã cập nhật đầy đủ theo review kỹ thuật.
 
-File migration chính thức:
+Các file thuộc Bước (b):
 - Up migration: [001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)
 - Down migration (rollback): [001_initial_schema.down.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.down.sql)
+- Công cụ chạy migration có bảng theo dõi phiên bản (`schema_migrations`): [migrate.mjs](file:///Users/wter/Downloads/FB_Automation/scripts/migrate.mjs)
+- Bộ test kiểm chứng ràng buộc schema: [schema-constraints.test.mjs](file:///Users/wter/Downloads/FB_Automation/tests/db/schema-constraints.test.mjs)
 
 ---
 
-## 1. Tổng quan 16 bảng nghiệp vụ (Schema `public`)
+## 1. Công cụ Migration & Theo dõi Phiên bản (`schema_migrations`)
 
-> **Lưu ý về `pg-boss@12.38.2`:** Khi khởi tạo, `pg-boss` tự động tạo và quản lý các bảng hàng đợi trong schema riêng `pgboss` trên cùng PostgreSQL database, giúp tách biệt bảng hàng đợi với 16 bảng nghiệp vụ ở schema `public` nhưng vẫn dùng chung DB transaction (ACID).
+- **Lựa chọn & Lý do:** Sử dụng **SQL-first Migration Runner** ([scripts/migrate.mjs](file:///Users/wter/Downloads/FB_Automation/scripts/migrate.mjs)) kết hợp bảng `schema_migrations`:
+  - Giữ nguyên file `.sql` thuần cho phép tận dụng toàn bộ tính năng đặc thù của PostgreSQL (partial index nhiều điều kiện, `CHECK` phức tạp, trigger `plpgsql`) mà không bị giới hạn bởi DSL của ORM/query builder.
+  - Công cụ **tự động bọc `BEGIN ... COMMIT`** quanh từng file migration kèm khóa `SELECT pg_advisory_xact_lock(...)` chống chạy trùng, nên trong file `.sql` không cần (và bị chặn nếu có) `BEGIN`/`COMMIT` thủ công.
+  - Lưu `checksum` (SHA-256) của nội dung file `.sql` vào bảng `schema_migrations (version, name, checksum, applied_at, execution_time_ms)` để phát hiện ngay nếu file migration đã chạy bị sửa đổi ngoài ý muốn.
+  - Không dùng `pgcrypto` vì PostgreSQL 13+ đã tích hợp sẵn `gen_random_uuid()` ở core và việc mã hóa `AES-256-GCM` / băm `SHA-256` thực hiện ở tầng Node.js (`node:crypto`).
+
+---
+
+## 2. Tổng quan 16 Bảng Nghiệp vụ (Schema `public`)
 
 | Nhóm | Bảng | Mục đích & Điểm thiết kế cốt lõi |
 | :--- | :--- | :--- |
 | **1. Người dùng & Phân quyền** | `users` | Lưu tài khoản `admin` và `sub_user` (người dùng phụ do Admin cấp). |
 | | `user_page_permissions` | Gán quyền chi tiết (`can_create_post`, `can_schedule_post`, `can_publish_now`, `can_view_insights`) cho từng `sub_user` trên từng `fb_pages`. `admin` mặc định thấy mọi Page. |
-| **2. OAuth & Token chính** | `oauth_states` | Lưu `state_hash` (SHA-256) dùng 1 lần (`consumed_at`) kèm hạn `expires_at` để chống CSRF khi OAuth Facebook Login. |
-| | `fb_connected_accounts` | Lưu tài khoản Facebook chính kết nối OAuth. Token dài hạn (`encrypted_user_token`) được mã hóa **AES-256-GCM** kèm `encryption_key_id`, `encryption_iv` (12 bytes), `encryption_auth_tag` (16 bytes) phục vụ xoay vòng khóa (Key Rotation). Hỗ trợ cả `login_mode = 'standard'` và `'business'` (`login_config_id`). Theo dõi `token_status` (`valid`, `expiring_soon`, `reauth_required`, `revoked`) và `reauth_instructions`. |
-| **3. Facebook Pages & Nhóm** | `fb_pages` | Lưu danh sách Page đồng bộ từ `/me/accounts` (`fb_page_id`, `page_name`, `category`, `tasks`). Lưu Page Access Token mã hóa AES-256-GCM kèm `encryption_key_id`. Có cờ `is_auto_post_enabled`, `pause_reason` (đặc biệt `'META_ERROR_368'`), cấu hình riêng (`max_posts_per_day`, `min_interval_seconds`, `allowed_time_windows`, `template_variables`, `configured_insight_metrics`) và `buc_cooldown_until` (cho mã lỗi 80001 / rate limit). |
+| **2. OAuth & Token chính** | `oauth_states` | Lưu `state_hash` (SHA-256) dùng 1 lần (`consumed_at`) kèm hạn `expires_at` chống CSRF. Mặc định `login_mode = 'business'`. |
+| | `fb_connected_accounts` | Lưu tài khoản Facebook chính kết nối OAuth (`login_mode = 'business'` kèm `login_config_id` cho `FB_LOGIN_CONFIG_ID`). Token dài hạn (`encrypted_user_token`) mã hóa **AES-256-GCM** kèm `encryption_key_id`, `encryption_iv`, `encryption_auth_tag`. Theo dõi `token_status` và `reauth_instructions`. |
+| **3. Facebook Pages & Nhóm** | `fb_pages` | Lưu danh sách Page đồng bộ từ `/me/accounts`. Lưu Page Access Token mã hóa AES-256-GCM kèm `encryption_key_id`. Có `is_auto_post_enabled`, `pause_reason` (`'META_ERROR_368'`), `configured_insight_metrics` mặc định mảng rỗng `'{}'`, và `buc_cooldown_until` (cho mã lỗi 80001 / rate limit). |
 | | `page_groups`, `page_group_members` | Gom nhóm các Page để đăng bài hàng loạt theo nhóm. |
-| **4. Media, Bài đăng & Lịch** | `media_assets` | Quản lý ảnh/video. Ưu tiên `source_type = 'local_file'` (`storage_path` từ `multer`) trước, hỗ trợ `'remote_url'` (`remote_url`) sau. Lưu `sha256_checksum` để tính `content_hash`. |
-| | `recurring_schedules` | Cấu hình lịch đăng lặp lại `daily` / `weekly` theo múi giờ `Asia/Ho_Chi_Minh`, lưu `next_run_at` cho cron job quét. |
-| | `posts` | Bài đăng gốc (`text`, `link`, `photo`, `multi_photo`, `video`). Trạng thái chuẩn: `draft` → `scheduled` → `processing` → `completed` / `partial_failed` / `failed` (hoặc `cancelled`). |
-| | `post_media` | Bảng nối `posts` và `media_assets` có `sort_order` (phục vụ đăng nhiều ảnh đúng thứ tự). |
-| | `post_targets` | Trạng thái độc lập của từng Page đích (`draft`, `scheduled`, `scheduled_on_fb`, `publishing`, `published`, `failed_retryable`, `failed`, `cancelled`). Hỗ trợ biến thể nội dung (`variant_message`, `rendered_message`), chống trùng (`content_hash`), `idempotency_key`, chế độ `is_dry_run` + `dry_run_payload`, phân loại lỗi (`last_error_code`, `last_error_category`), và đối soát bài kẹt (`publishing_started_at`, `reconcile_status`). |
-| **5. Thống kê (Time-series)** | `post_insights_history` | Lưu chuỗi thời gian (`fetched_at`): `reactions_count`, `comments_count`, `shares_count` (từ Post node) và `reach_count` + `raw_insights_payload` (từ `/insights`), kèm `deprecated_metrics` nếu Meta đổi tên/ngừng hỗ trợ metric. |
-| **6. Webhook & Giám sát** | `webhook_events` | Lưu sự kiện Webhook sau khi xác thực `X-Hub-Signature-256` (`delivery_hash` chống trùng lặp, xử lý bất đồng bộ qua worker). |
-| | `system_alerts` | Lưu cảnh báo vận hành (`REAUTH_REQUIRED`, `PAGE_PAUSED_368`, `PAGE_REVOKED`, `RATE_LIMIT_BUC_80001`, `STUCK_POST_UNCONFIRMED`, `INSIGHT_METRIC_DEPRECATED`) kèm `action_instructions`. |
-| | `audit_logs` | Nhật ký thao tác theo `user_id` và `page_id` (trường `metadata` bắt buộc đi qua bộ lọc che dữ liệu nhạy cảm trước khi lưu). |
+| **4. Media, Bài đăng & Lịch** | `media_assets` | Quản lý ảnh/video: `local_file` (`storage_path` từ `multer`) trước, `remote_url` sau; lưu `sha256_checksum`. |
+| | `recurring_schedules` | Cấu hình lịch đăng lặp lại `daily` / `weekly` theo múi giờ `Asia/Ho_Chi_Minh`. |
+| | `posts` | Bài đăng gốc (`text`, `link`, `photo`, `multi_photo`, `video`). Vòng đời: `draft` → `scheduled` → `processing` → `completed` / `partial_failed` / `failed` (`cancelled`). |
+| | `post_media` | Bảng nối `posts` và `media_assets` có `sort_order`. |
+| | `post_targets` | Trạng thái độc lập của từng Page đích. Hỗ trợ biến thể nội dung, chống trùng (`content_hash`), `idempotency_key`, `is_dry_run` + `dry_run_payload`, phân loại lỗi, và đối soát bài kẹt (`publishing_started_at`, `reconcile_status`). |
+| **5. Thống kê (Time-series)** | `post_insights_history` | Lưu chuỗi thời gian (`fetched_at`): `reactions_count`, `comments_count`, `shares_count` (từ Post node) và `reach_count` + `raw_insights_payload` + `deprecated_metrics` (từ `/insights`). |
+| **6. Webhook & Giám sát** | `webhook_events` | Lưu sự kiện Webhook sau khi xác thực `X-Hub-Signature-256` (`delivery_hash` chống trùng lặp). |
+| | `system_alerts` | Lưu cảnh báo vận hành (`REAUTH_REQUIRED`, `PAGE_PAUSED_368`, `PAGE_REVOKED`, `RATE_LIMIT_BUC_80001`, `STUCK_POST_UNCONFIRMED`, `INSIGHT_METRIC_DEPRECATED`). |
+| | `audit_logs` | Nhật ký thao tác theo `user_id` và `page_id` (đã lọc dữ liệu nhạy cảm). |
 
 ---
 
-## 2. Các Index & Ràng buộc Quan trọng
+## 3. Các Ràng buộc Toàn vẹn & Partial Index Trọng yếu (Đã kiểm chứng bằng Test)
 
-1. **Chống trùng lặp nội dung (`idx_post_targets_page_content_hash`):**
-   Partial index trên `(page_id, content_hash, created_at DESC) WHERE status NOT IN ('cancelled', 'failed', 'draft')` giúp kiểm tra tức thời xem cùng một Page đã đăng/lên lịch nội dung trùng `content_hash` trong cửa sổ thời gian (`dedup_window_hours`) hay chưa.
-2. **Kiểm tra hạn mức bài/ngày & giãn cách (`idx_post_targets_page_published_at`):**
-   Partial index trên `(page_id, published_at DESC) WHERE status = 'published'` giúp Worker đếm nhanh số bài đã đăng trong ngày (theo múi giờ `Asia/Ho_Chi_Minh`) so với `fb_pages.max_posts_per_day`.
-3. **Quét bài kẹt `publishing` (`idx_post_targets_stuck_publishing`):**
-   Partial index trên `(publishing_started_at, updated_at) WHERE status = 'publishing'` tối ưu cho cron job `stuck-publishing-reconcile` chạy mỗi 5 phút để phát hiện bài bị kẹt khi Worker sập giữa chừng và đối soát qua `/{page-id}/published_posts` hoặc `/{page-id}/scheduled_posts`.
-4. **Ràng buộc nguồn Media (`chk_media_source_location`):**
-   Đảm bảo ở cấp DB: nếu `source_type = 'local_file'` thì bắt buộc có `storage_path`, nếu `source_type = 'remote_url'` thì bắt buộc có `remote_url`.
+1. **Loại trừ dòng `dry-run` khỏi Partial Index chống trùng & hạn mức ngày (`is_dry_run = FALSE`):**
+   - `idx_post_targets_page_content_hash`: `WHERE is_dry_run = FALSE AND status NOT IN ('cancelled', 'failed', 'draft')`.
+   - `idx_post_targets_page_published_at`: `WHERE status = 'published' AND is_dry_run = FALSE`.
+   - **Quy tắc bắt buộc ở tầng ứng dụng:** Mọi câu truy vấn kiểm tra trùng `content_hash` hoặc đếm số bài đăng trong ngày (`max_posts_per_day`, `min_interval_seconds`) **bắt buộc phải kèm `AND is_dry_run = FALSE`** để khớp với partial index và không để các lần chạy thử chặn nhầm bài đăng thật.
+2. **Bảo vệ dữ liệu lịch sử bằng `ON DELETE RESTRICT`:**
+   - Toàn bộ chuỗi `fb_connected_accounts → fb_pages → post_targets → post_insights_history` đều dùng `ON DELETE RESTRICT`.
+   - Khi ngắt kết nối tài khoản hoặc Page bị thu hồi quyền, hệ thống **chỉ đổi trạng thái** (`status = 'revoked'`, `token_status = 'revoked'`, `is_auto_post_enabled = FALSE`), tuyệt đối không xóa mất lịch sử bài đăng và thống kê.
+3. **Ràng buộc `chk_post_targets_fb_post_id_dry_run`:**
+   - Khi `is_dry_run = TRUE`: bắt buộc `fb_post_id IS NULL`.
+   - Khi `is_dry_run = FALSE` và `status = 'published'`: bắt buộc `fb_post_id IS NOT NULL` và không được là chuỗi rỗng (`btrim(fb_post_id) <> ''`).

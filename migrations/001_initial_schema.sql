@@ -1,17 +1,18 @@
 -- =============================================================================
 -- Migration: 001_initial_schema.sql
 -- Hệ thống Quản lý Nhiều Facebook Page & Đăng bài Tự động (Graph API)
--- Database: PostgreSQL 15+ (Tested on PostgreSQL 17)
--- Lưu ý: pg-boss@12.38.2 tự quản lý schema riêng (`pgboss`) khi khởi động,
---        nên các bảng nghiệp vụ dưới đây nằm ở schema `public`.
+-- Database: PostgreSQL 15+ (Đã kiểm thử trên PostgreSQL 17)
+-- Lưu ý:
+-- 1. Không dùng BEGIN/COMMIT thủ công trong file này vì công cụ migration
+--    tự động bọc toàn bộ file trong một database transaction (ACID).
+-- 2. Không cần extension pgcrypto vì PostgreSQL 13+ đã tích hợp sẵn hàm
+--    gen_random_uuid() ở tầng core, và mã hóa AES-256-GCM / băm SHA-256
+--    được thực hiện tại tầng ứng dụng Node.js (node:crypto).
+-- 3. pg-boss@12.38.2 tự quản lý schema riêng (`pgboss`) khi khởi động,
+--    nên các bảng nghiệp vụ dưới đây nằm ở schema `public`.
 -- =============================================================================
 
-BEGIN;
-
--- 1. Extensions
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
--- 2. Trigger function tự động cập nhật cột updated_at
+-- Hàm trigger tự động cập nhật cột updated_at khi bản ghi thay đổi
 CREATE OR REPLACE FUNCTION set_updated_at_timestamp()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -49,7 +50,7 @@ CREATE TABLE oauth_states (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   state_hash VARCHAR(64) NOT NULL UNIQUE, -- SHA-256 của chuỗi state gốc
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  login_mode VARCHAR(32) NOT NULL DEFAULT 'standard'
+  login_mode VARCHAR(32) NOT NULL DEFAULT 'business'
     CHECK (login_mode IN ('standard', 'business')),
   redirect_uri TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
@@ -66,9 +67,9 @@ CREATE TABLE fb_connected_accounts (
   fb_user_id VARCHAR(64) NOT NULL UNIQUE,
   fb_user_name VARCHAR(255),
   connected_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  login_mode VARCHAR(32) NOT NULL DEFAULT 'standard'
+  login_mode VARCHAR(32) NOT NULL DEFAULT 'business'
     CHECK (login_mode IN ('standard', 'business')),
-  login_config_id VARCHAR(128), -- Dùng khi FB_LOGIN_MODE = 'business' (FB_LOGIN_CONFIG_ID)
+  login_config_id VARCHAR(128), -- Dùng cho Facebook Login for Business (FB_LOGIN_CONFIG_ID)
 
   -- Long-lived User Access Token mã hóa AES-256-GCM kèm key_id để hỗ trợ xoay khóa
   encrypted_user_token TEXT NOT NULL,
@@ -102,7 +103,9 @@ FOR EACH ROW EXECUTE FUNCTION set_updated_at_timestamp();
 
 CREATE TABLE fb_pages (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  connected_account_id UUID NOT NULL REFERENCES fb_connected_accounts(id) ON DELETE CASCADE,
+  -- Dùng ON DELETE RESTRICT: khi ngắt kết nối tài khoản chính, hệ thống chỉ đổi trạng thái
+  -- (status = 'revoked', token_status = 'revoked'), tuyệt đối không xóa dây chuyền Page và lịch sử.
+  connected_account_id UUID NOT NULL REFERENCES fb_connected_accounts(id) ON DELETE RESTRICT,
   fb_page_id VARCHAR(64) NOT NULL UNIQUE,
   page_name VARCHAR(255) NOT NULL,
   category VARCHAR(255),
@@ -135,8 +138,8 @@ CREATE TABLE fb_pages (
   allowed_time_windows JSONB NOT NULL DEFAULT '[{"start":"06:00","end":"23:00"}]'::jsonb,
   template_variables JSONB NOT NULL DEFAULT '{}'::jsonb, -- Biến nội dung theo Page: {"hotline": "...", "hashtag": "..."}
 
-  -- Cấu hình danh sách metric Insights động (do Meta có thể đổi tên/deprecate metric)
-  configured_insight_metrics TEXT[] NOT NULL DEFAULT ARRAY['post_impressions_unique'],
+  -- Cấu hình danh sách metric Insights động (mặc định mảng rỗng; cấu hình sau khi đối chiếu App Dashboard)
+  configured_insight_metrics TEXT[] NOT NULL DEFAULT '{}',
 
   -- Theo dõi cooldown khi gặp Rate Limit (4, 17, 32, 613) hoặc BUC 80001
   buc_cooldown_until TIMESTAMPTZ,
@@ -314,14 +317,16 @@ CREATE TABLE post_media (
 CREATE TABLE post_targets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   post_id UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
-  page_id UUID NOT NULL REFERENCES fb_pages(id) ON DELETE CASCADE,
+  -- Dùng ON DELETE RESTRICT cho page_id: khi ngắt kết nối hoặc Page bị thu hồi quyền,
+  -- chỉ đổi trạng thái Page (status = 'revoked'), không xóa lịch sử bài đăng của Page.
+  page_id UUID NOT NULL REFERENCES fb_pages(id) ON DELETE RESTRICT,
 
   -- Biến thể nội dung & chống trùng lặp (content_hash)
   variant_message TEXT,
   rendered_message TEXT NOT NULL,
   content_hash VARCHAR(64) NOT NULL, -- SHA-256(normalized_message + link + sorted_media_checksums)
 
-  -- Chế độ lên lịch & thời점 thực thi (đã cộng giãn cách + jitter)
+  -- Chế độ lên lịch & thời điểm thực thi (đã cộng giãn cách + jitter)
   schedule_mode VARCHAR(32) NOT NULL DEFAULT 'internal'
     CHECK (schedule_mode IN ('immediate', 'internal', 'fb_native')),
   scheduled_for TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -386,18 +391,37 @@ CREATE TABLE post_targets (
 
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (post_id, page_id)
+  UNIQUE (post_id, page_id),
+
+  -- Ràng buộc toàn vẹn giữa trạng thái đăng thật, dry-run và fb_post_id:
+  -- 1) Dòng is_dry_run = TRUE tuyệt đối không được có fb_post_id (bắt buộc fb_post_id IS NULL).
+  -- 2) Dòng đăng thật (is_dry_run = FALSE) khi status = 'published' bắt buộc phải có fb_post_id hợp lệ (khác NULL và không rỗng).
+  CONSTRAINT chk_post_targets_fb_post_id_dry_run CHECK (
+    (is_dry_run = TRUE AND fb_post_id IS NULL)
+    OR
+    (
+      is_dry_run = FALSE
+      AND (fb_post_id IS NULL OR btrim(fb_post_id) <> '')
+      AND (status <> 'published' OR fb_post_id IS NOT NULL)
+    )
+  )
 );
 
--- Index chống trùng nội dung (content_hash) trên cùng 1 Page
+-- Index chống trùng nội dung (content_hash) trên cùng 1 Page (chỉ áp dụng cho bài đăng thật).
+-- LƯU Ý QUAN TRỌNG: Truy vấn kiểm tra trùng lặp nội dung trong ứng dụng BẮT BUỘC phải có điều kiện
+-- `WHERE page_id = $1 AND content_hash = $2 AND is_dry_run = FALSE AND status NOT IN ('cancelled', 'failed', 'draft')`
+-- để khớp với partial index này và loại bỏ hoàn toàn các dòng chạy thử (dry-run).
 CREATE INDEX idx_post_targets_page_content_hash
   ON post_targets (page_id, content_hash, created_at DESC)
-  WHERE status NOT IN ('cancelled', 'failed', 'draft');
+  WHERE is_dry_run = FALSE AND status NOT IN ('cancelled', 'failed', 'draft');
 
--- Index kiểm tra hạn mức số bài/ngày và khoảng cách giữa các bài trên cùng Page
+-- Index kiểm tra hạn mức số bài/ngày và khoảng cách giữa các bài trên cùng Page (chỉ tính bài đăng thật).
+-- LƯU Ý QUAN TRỌNG: Truy vấn đếm số bài đã đăng trong ngày hoặc kiểm tra khoảng cách đăng gần nhất
+-- BẮT BUỘC phải có điều kiện `WHERE page_id = $1 AND status = 'published' AND is_dry_run = FALSE`
+-- để khớp với partial index này và không tính các dòng chạy thử (dry-run) vào hạn mức của Page.
 CREATE INDEX idx_post_targets_page_published_at
   ON post_targets (page_id, published_at DESC)
-  WHERE status = 'published';
+  WHERE status = 'published' AND is_dry_run = FALSE;
 
 -- Index phục vụ job quét bài kẹt ở trạng thái 'publishing' (stuck-publishing-reconcile)
 CREATE INDEX idx_post_targets_stuck_publishing
@@ -419,8 +443,10 @@ FOR EACH ROW EXECUTE FUNCTION set_updated_at_timestamp();
 
 CREATE TABLE post_insights_history (
   id BIGSERIAL PRIMARY KEY,
-  post_target_id UUID NOT NULL REFERENCES post_targets(id) ON DELETE CASCADE,
-  page_id UUID NOT NULL REFERENCES fb_pages(id) ON DELETE CASCADE,
+  -- Dùng ON DELETE RESTRICT cho cả post_target_id và page_id để bảo toàn lịch sử thống kê
+  -- trong chuỗi fb_connected_accounts -> fb_pages -> post_targets -> post_insights_history.
+  post_target_id UUID NOT NULL REFERENCES post_targets(id) ON DELETE RESTRICT,
+  page_id UUID NOT NULL REFERENCES fb_pages(id) ON DELETE RESTRICT,
   fb_post_id VARCHAR(128) NOT NULL,
   fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
@@ -522,5 +548,3 @@ CREATE TABLE audit_logs (
 CREATE INDEX idx_audit_logs_user_created ON audit_logs (user_id, created_at DESC);
 CREATE INDEX idx_audit_logs_page_created ON audit_logs (page_id, created_at DESC);
 CREATE INDEX idx_audit_logs_action_created ON audit_logs (action, created_at DESC);
-
-COMMIT;

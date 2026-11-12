@@ -11,6 +11,7 @@ import { LoginPage } from './pages/LoginPage';
 import { MediaPage } from './pages/MediaPage';
 import { OAuthCallbackPage } from './pages/OAuthCallbackPage';
 import { PageGroupsPage } from './pages/PageGroupsPage';
+import { PageDetailPage } from './pages/PageDetailPage';
 import { PagesPage } from './pages/PagesPage';
 import { PostsPage } from './pages/PostsPage';
 import { RecurringSchedulesPage } from './pages/RecurringSchedulesPage';
@@ -66,6 +67,7 @@ export function App() {
           >
             <Route index element={<Navigate to="/pages" replace />} />
             <Route path="/pages" element={<PagesPage />} />
+            <Route path="/pages/:pageId" element={<PageDetailPage />} />
             <Route path="/page-groups" element={<PageGroupsPage />} />
             <Route path="/account/security" element={<SecurityPage />} />
 

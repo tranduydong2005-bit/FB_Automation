@@ -36,7 +36,7 @@ export function buildSuccessBody({ dryRun, requestId, data, meta }) {
 
 export function buildErrorBody({ dryRun, requestId, code, message, details }) {
   const errObj = {
-    code: String(code || 'INTERNAL_SERVER_ERROR'),
+    code: String(code || 'INTERNAL_ERROR'),
     message: redactString(String(message || 'Đã xảy ra lỗi không xác định')),
   };
   if (details !== undefined) {

@@ -169,14 +169,14 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
     assert.equal(readyBody.data.status, 'ready');
   });
 
-  it('2. Định dạng lỗi thống nhất (404 NOT_FOUND, 403 ORIGIN_MISMATCH từ CORS allowlist)', async () => {
+  it('2. Định dạng lỗi thống nhất (404 RESOURCE_NOT_FOUND, 403 CORS_ORIGIN_DENIED từ CORS allowlist)', async () => {
     const notFoundRes = await fetch(`${baseUrl}/api/v1/does-not-exist`);
     assert.equal(notFoundRes.status, 404);
     const notFoundBody = await notFoundRes.json();
     assert.equal(notFoundBody.ok, false);
     assert.equal(notFoundBody.dry_run, true);
     assert.ok(notFoundBody.request_id);
-    assert.equal(notFoundBody.error.code, 'NOT_FOUND');
+    assert.equal(notFoundBody.error.code, 'RESOURCE_NOT_FOUND');
 
     const badOriginRes = await fetch(`${baseUrl}/api/v1/health`, {
       headers: { Origin: 'https://evil.example.com' },
@@ -184,7 +184,7 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
     assert.equal(badOriginRes.status, 403);
     const badOriginBody = await badOriginRes.json();
     assert.equal(badOriginBody.ok, false);
-    assert.equal(badOriginBody.error.code, 'ORIGIN_MISMATCH');
+    assert.equal(badOriginBody.error.code, 'CORS_ORIGIN_DENIED');
   });
 
   it('3. Thứ tự middleware + diskStorage upload: chặn Auth/CSRF/Quyền trước multer, kiểm tra magic bytes + giới hạn riêng ảnh/video và dọn sạch file tạm', async () => {
@@ -194,7 +194,7 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
     });
     assert.equal(unauthRes.status, 401);
 
-    // 3b. Cookie thiếu CSRF -> 403 CSRF_INVALID
+    // 3b. Cookie thiếu CSRF -> 403 CSRF_TOKEN_INVALID
     const noCsrfRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
       method: 'POST',
       headers: {
@@ -203,9 +203,9 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       },
     });
     assert.equal(noCsrfRes.status, 403);
-    assert.equal((await noCsrfRes.json()).error.code, 'CSRF_INVALID');
+    assert.equal((await noCsrfRes.json()).error.code, 'CSRF_TOKEN_INVALID');
 
-    // 3c. Sub_user không có quyền can_create_post -> 403 PAGE_PERMISSION_DENIED
+    // 3c. Sub_user không có quyền can_create_post -> 403 PAGE_ACCESS_DENIED
     const subCsrf = deriveCsrfToken(config.CSRF_SERVER_SECRET, subNoPermSessionId);
     const noPermRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
       method: 'POST',
@@ -216,9 +216,9 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       },
     });
     assert.equal(noPermRes.status, 403);
-    assert.equal((await noPermRes.json()).error.code, 'PAGE_PERMISSION_DENIED');
+    assert.equal((await noPermRes.json()).error.code, 'PAGE_ACCESS_DENIED');
 
-    // 3d. Upload file sai magic bytes (script giả PNG) -> 400 INVALID_MEDIA_TYPE và xóa file tạm
+    // 3d. Upload file sai magic bytes (script giả PNG) -> 400 UNSUPPORTED_MEDIA_TYPE và xóa file tạm
     const badForm = new FormData();
     badForm.append('file', new Blob(['#!/bin/sh\necho bad\n'], { type: 'image/png' }), 'evil.png');
     const badMagicRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
@@ -227,9 +227,9 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       body: badForm,
     });
     assert.equal(badMagicRes.status, 400);
-    assert.equal((await badMagicRes.json()).error.code, 'INVALID_MEDIA_TYPE');
+    assert.equal((await badMagicRes.json()).error.code, 'UNSUPPORTED_MEDIA_TYPE');
 
-    // 3e. Upload ảnh PNG hợp lệ nhưng > MAX_IMAGE_SIZE_BYTES (1024B) -> 413 IMAGE_TOO_LARGE
+    // 3e. Upload ảnh PNG hợp lệ nhưng > MAX_IMAGE_SIZE_BYTES (1024B) -> 413 MEDIA_FILE_TOO_LARGE
     const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     const bigImageBuf = Buffer.concat([pngSig, Buffer.alloc(1500, 1)]);
     const bigImgForm = new FormData();
@@ -240,7 +240,7 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       body: bigImgForm,
     });
     assert.equal(bigImgRes.status, 413);
-    assert.equal((await bigImgRes.json()).error.code, 'IMAGE_TOO_LARGE');
+    assert.equal((await bigImgRes.json()).error.code, 'MEDIA_FILE_TOO_LARGE');
 
     // 3f. Upload video MP4 cùng kích thước >1024B (<4096B MAX_VIDEO_SIZE_BYTES) -> vượt qua multer & magic-bytes check (tới khung handler 501) và tự dọn file tạm
     const mp4Sig = Buffer.concat([
@@ -290,7 +290,7 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
     assert.equal(recurringRes.status, 501, 'recurring-schedules phải chấp nhận payload > 256kb (tới 4mb)');
   });
 
-  it('5. IP Rate Limiter đặt TRƯỚC Auth: chặn các request chưa xác thực / quét endpoint bằng 429 RATE_LIMIT_EXCEEDED + Retry-After', async () => {
+  it('5. IP Rate Limiter đặt TRƯỚC Auth: chặn các request chưa xác thực / quét endpoint bằng 429 RATE_LIMITED + Retry-After', async () => {
     const tightConfig = makeTestConfig({ API_IP_RATE_LIMIT_MAX: '2' });
     const tightApp = createApp({ config: tightConfig });
     const tightServer = await new Promise((resolve) => {
@@ -309,7 +309,7 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       assert.ok(Number(r3.headers.get('retry-after')) >= 1);
       const r3Body = await r3.json();
       assert.equal(r3Body.ok, false);
-      assert.equal(r3Body.error.code, 'RATE_LIMIT_EXCEEDED');
+      assert.equal(r3Body.error.code, 'RATE_LIMITED');
     } finally {
       await new Promise((resolve) => tightServer.close(resolve));
     }

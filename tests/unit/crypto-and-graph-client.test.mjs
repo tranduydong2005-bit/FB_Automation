@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  decryptToken,
+  encryptToken,
+} from '../../src/common/crypto.mjs';
+import { loadEnvConfig } from '../../src/config/env.mjs';
+import {
+  buildFacebookOAuthDialogUrl,
+  computeAppSecretProof,
+  createGraphClient,
+  GraphApiError,
+} from '../../src/infra/graph-client.mjs';
+
+function makeUnitConfig(overrides = {}) {
+  return loadEnvConfig({
+    NODE_ENV: 'test',
+    PORT: '3000',
+    HOST: '127.0.0.1',
+    TRUST_PROXY: 'false',
+    DRY_RUN: 'true',
+    DATABASE_URL: 'postgresql://127.0.0.1:5432/fb_automation_test',
+    COOKIE_SECURE: 'false',
+    CORS_ALLOWED_ORIGINS: 'http://localhost:3000',
+    CSRF_SERVER_SECRET: '0123456789abcdef0123456789abcdef0123456789abcdef',
+    ENCRYPTION_KEYS_JSON: JSON.stringify({
+      currentKeyId: 'k1',
+      keys: {
+        k1: '11'.repeat(32),
+        k2: '22'.repeat(32),
+      },
+    }),
+    GRAPH_API_VERSION: 'v22.0',
+    FB_APP_ID: 'app_999',
+    FB_APP_SECRET: 'super_secret_app_value_123',
+    FB_LOGIN_MODE: 'business',
+    FB_LOGIN_CONFIG_ID: 'cfg_business_888',
+    FB_OAUTH_REDIRECT_URI: 'http://localhost:3000/api/v1/oauth/facebook/callback',
+    WEBHOOK_VERIFY_TOKEN: 'verify_token_123456',
+    ...overrides,
+  });
+}
+
+describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
+  it('1. encryptToken/decryptToken dùng AES-256-GCM (12B IV, 16B AuthTag) và hỗ trợ xoay khóa k1 -> k2', () => {
+    const keysV1 = {
+      currentKeyId: 'k1',
+      keys: {
+        k1: 'aa'.repeat(32),
+      },
+    };
+    const rawUserToken = 'EAAB_test_secret_user_token_value_123456';
+    const enc1 = encryptToken(rawUserToken, keysV1);
+
+    assert.equal(enc1.keyId, 'k1');
+    assert.equal(Buffer.from(enc1.iv, 'base64').length, 12);
+    assert.equal(Buffer.from(enc1.authTag, 'base64').length, 16);
+    assert.notEqual(enc1.ciphertext, rawUserToken);
+
+    // Xoay khóa sang k2 (vẫn giữ k1 để giải mã token cũ)
+    const keysV2 = {
+      currentKeyId: 'k2',
+      keys: {
+        k1: 'aa'.repeat(32),
+        k2: 'bb'.repeat(32),
+      },
+    };
+    assert.equal(decryptToken(enc1, keysV2), rawUserToken);
+
+    const enc2 = encryptToken(rawUserToken, keysV2);
+    assert.equal(enc2.keyId, 'k2');
+    assert.equal(decryptToken(enc2, keysV2), rawUserToken);
+
+    // Chỉnh sửa 1 byte authTag hoặc ciphertext phải báo lỗi giải mã GCM
+    const tamperedTag = Buffer.from(enc2.authTag, 'base64');
+    tamperedTag[0] ^= 0xff;
+    assert.throws(() =>
+      decryptToken({ ...enc2, authTag: tamperedTag.toString('base64') }, keysV2)
+    );
+  });
+
+  it('2. buildFacebookOAuthDialogUrl tạo URL đúng theo FB_LOGIN_MODE=business vs standard', () => {
+    const bizConfig = makeUnitConfig();
+    const bizUrl = new URL(
+      buildFacebookOAuthDialogUrl({
+        config: bizConfig,
+        state: 'state_abc_123',
+        redirectUri: 'http://localhost:3000/api/v1/oauth/facebook/callback',
+      })
+    );
+    assert.equal(bizUrl.pathname, '/v22.0/dialog/oauth');
+    assert.equal(bizUrl.searchParams.get('config_id'), 'cfg_business_888');
+    assert.equal(bizUrl.searchParams.get('state'), 'state_abc_123');
+    assert.equal(bizUrl.searchParams.get('scope'), null);
+
+    const stdConfig = makeUnitConfig({ FB_LOGIN_MODE: 'standard' });
+    const stdUrl = new URL(
+      buildFacebookOAuthDialogUrl({
+        config: stdConfig,
+        state: 'state_std_456',
+        redirectUri: 'http://localhost:3000/api/v1/oauth/facebook/callback',
+      })
+    );
+    assert.equal(stdUrl.searchParams.get('config_id'), null);
+    assert.ok(stdUrl.searchParams.get('scope')?.includes('pages_manage_posts'));
+  });
+
+  it('3. GraphClient gửi token qua Bearer + appsecret_proof, POST form-urlencoded cho oauth/access_token, và phân trang /me/accounts', async () => {
+    const config = makeUnitConfig();
+    const calls = [];
+    const userToken = 'EAAG_user_long_lived_mock_token';
+    const expectedProof = computeAppSecretProof(userToken, config.FB_APP_SECRET);
+
+    const mockFetch = async (url, init) => {
+      calls.push({ url: String(url), method: init.method, headers: init.headers, body: init.body });
+      const u = new URL(url);
+
+      if (u.pathname.endsWith('/oauth/access_token')) {
+        const params = new URLSearchParams(init.body);
+        if (params.get('grant_type') === 'fb_exchange_token') {
+          return new Response(
+            JSON.stringify({ access_token: userToken, token_type: 'bearer', expires_in: 5184000 }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ access_token: 'short_tok_123', token_type: 'bearer', expires_in: 3600 }),
+          { status: 200 }
+        );
+      }
+
+      if (u.pathname.endsWith('/debug_token')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              is_valid: true,
+              user_id: 'fb_u_1',
+              scopes: ['pages_show_list', 'pages_manage_posts'],
+              expires_at: Math.floor(Date.now() / 1000) + 86400 * 30,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (u.pathname.endsWith('/me/accounts')) {
+        const after = u.searchParams.get('after');
+        if (!after) {
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'p1', name: 'Page 1', access_token: 'ptok_1', tasks: ['MANAGE'] }],
+              paging: {
+                // Giả lập Meta trả access_token trong paging.next để test client tự bóc bỏ khỏi URL
+                next: 'https://graph.facebook.com/v22.0/me/accounts?after=cursor_2&access_token=SHOULD_BE_STRIPPED',
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'p2', name: 'Page 2', access_token: 'ptok_2', tasks: ['CREATE_CONTENT'] }],
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response(JSON.stringify({ error: { message: 'Unexpected', code: 999 } }), {
+        status: 400,
+      });
+    };
+
+    const client = createGraphClient({ config, fetchImpl: mockFetch });
+
+    const shortTok = await client.exchangeCodeForShortLivedToken({
+      code: 'oauth_code_1',
+      redirectUri: config.FB_OAUTH_REDIRECT_URI,
+    });
+    assert.equal(shortTok.access_token, 'short_tok_123');
+    // Tuyệt đối không có client_secret hoặc access_token trên URL query
+    assert.equal(new URL(calls[0].url).search, '');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].headers['Content-Type'], 'application/x-www-form-urlencoded');
+    assert.ok(calls[0].body.includes('client_secret='));
+
+    const longTok = await client.exchangeForLongLivedUserToken({
+      shortLivedToken: shortTok.access_token,
+    });
+    assert.equal(longTok.access_token, userToken);
+    assert.equal(new URL(calls[1].url).search, '');
+
+    const pages = await client.listAllManagedPages({ userAccessToken: userToken });
+    assert.equal(pages.length, 2);
+    assert.deepEqual(
+      pages.map((p) => p.id),
+      ['p1', 'p2']
+    );
+
+    // Kiểm tra Bearer + appsecret_proof và URL paging.next đã bị strip access_token
+    for (const c of calls.slice(2)) {
+      assert.equal(c.headers.Authorization, `Bearer ${userToken}`);
+      const u = new URL(c.url);
+      assert.equal(u.searchParams.get('appsecret_proof'), expectedProof);
+      assert.equal(u.searchParams.get('access_token'), null);
+    }
+  });
+
+  it('4. GraphClient từ chối paging.next khác origin và bọc lỗi GraphApiError sạch sẽ', async () => {
+    const config = makeUnitConfig();
+    const ssrfClient = createGraphClient({
+      config,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [],
+            paging: { next: 'https://evil.attacker.example/steal-bearer' },
+          }),
+          { status: 200 }
+        ),
+    });
+
+    await assert.rejects(
+      () => ssrfClient.listAllManagedPages({ userAccessToken: 'tok_123' }),
+      (err) => err instanceof GraphApiError && err.code === 'GRAPH_API_INVALID_PAGINATION_URL'
+    );
+  });
+});

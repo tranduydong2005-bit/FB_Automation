@@ -1,23 +1,188 @@
 /**
- * Module skeleton: pages (`/api/v1/pages`)
- * (Logic đồng bộ Page, cấu hình quota/time-windows, resume sau lỗi 368 sẽ cài đặt ở Bước e & f)
+ * Module Pages Router (`/api/v1/pages`)
+ * - M1.9:  GET /api/v1/pages
+ * - M1.10: GET /api/v1/pages/:pageId
+ * - M1.11: PATCH /api/v1/pages/:pageId/config
+ * (Các endpoint `/resume`, `/reconcile-posts`, `/webhook-subscribe` cài đặt ở các đợt sau)
  */
 
 import { Router } from 'express';
-import { AppError } from '../../common/errors.mjs';
+import { z } from 'zod';
+import { AppError, buildSuccessBody } from '../../common/errors.mjs';
+import {
+  createRequireAuth,
+  createRequireCsrfAndOrigin,
+  requireRole,
+} from '../../middleware/security.mjs';
+import { createDbSessionResolver } from '../auth/index.mjs';
+import {
+  getPageDetailsForUser,
+  listPagesForUser,
+  updatePageConfig,
+} from './service.mjs';
 
-export function createPagesRouter() {
+export { serializePage } from './service.mjs';
+
+export const ListPagesQuerySchema = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    cursor: z.string().min(1).max(512).optional(),
+    status: z.enum(['active', 'revoked', 'paused', 'reauth_required']).optional(),
+    token_status: z.enum(['valid', 'expiring_soon', 'reauth_required', 'revoked']).optional(),
+    search: z.string().trim().min(1).max(100).optional(),
+    is_auto_post_enabled: z
+      .enum(['true', 'false'])
+      .transform((v) => v === 'true')
+      .optional(),
+  })
+  .strict();
+
+const TimeWindowSchema = z
+  .object({
+    start: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Thời gian start phải đúng định dạng HH:MM (00:00-23:59)'),
+    end: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Thời gian end phải đúng định dạng HH:MM (00:00-23:59)'),
+  })
+  .strict();
+
+export const UpdatePageConfigBodySchema = z
+  .object({
+    is_auto_post_enabled: z
+      .boolean()
+      .refine((v) => v === false, {
+        message:
+          'is_auto_post_enabled chỉ được đặt thành false qua /config; để bật lại bắt buộc gọi POST /api/v1/pages/:pageId/resume',
+      })
+      .optional(),
+    max_posts_per_day: z.number().int().min(1).max(50).optional(),
+    min_interval_seconds: z.number().int().min(60).max(86400).optional(),
+    allowed_time_windows: z.array(TimeWindowSchema).max(10).optional(),
+    template_variables: z
+      .record(z.string().trim().min(1).max(64), z.string().max(1000))
+      .optional(),
+    configured_insight_metrics: z
+      .array(z.string().trim().min(1).max(100))
+      .max(20)
+      .optional(),
+  })
+  .strict()
+  .refine((obj) => Object.keys(obj).length > 0, {
+    message: 'Cần cung cấp ít nhất 1 trường cấu hình để cập nhật',
+  });
+
+const UuidParamSchema = z.string().uuid('pageId phải là UUID hợp lệ');
+
+function parseWithSchema(schema, payload) {
+  const result = schema.safeParse(payload);
+  if (!result.success) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      result.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
+      result.error.issues.map((i) => ({ path: i.path, message: i.message }))
+    );
+  }
+  return result.data;
+}
+
+export function createPagesRouter({ config, dbPool = null, queueAdapter = null, sessionResolver = null }) {
   const router = Router();
+  const resolvedSessionFn =
+    sessionResolver || (dbPool ? createDbSessionResolver({ dbPool, config }) : null);
+
+  const requireAuth = createRequireAuth({
+    config,
+    sessionResolver: resolvedSessionFn,
+  });
+  const requireCsrfAndOrigin = createRequireCsrfAndOrigin(config);
+  const requireAdmin = requireRole('admin');
+
+  // M1.9: GET /api/v1/pages
+  router.get('/', requireAuth, async (req, res, next) => {
+    try {
+      const filters = parseWithSchema(ListPagesQuerySchema, req.query || {});
+      const data = await listPagesForUser({ dbPool, user: req.user, filters });
+      return res.status(200).json(
+        buildSuccessBody({
+          dryRun: req.effectiveDryRun,
+          requestId: req.requestId,
+          data,
+        })
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // M1.10: GET /api/v1/pages/:pageId
+  router.get('/:pageId', requireAuth, async (req, res, next) => {
+    try {
+      const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+      const data = await getPageDetailsForUser({ dbPool, user: req.user, pageId });
+      return res.status(200).json(
+        buildSuccessBody({
+          dryRun: req.effectiveDryRun,
+          requestId: req.requestId,
+          data,
+        })
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // M1.11: PATCH /api/v1/pages/:pageId/config
+  router.patch(
+    '/:pageId/config',
+    requireAuth,
+    requireCsrfAndOrigin,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+        const patch = parseWithSchema(UpdatePageConfigBodySchema, req.body);
+        const data = await updatePageConfig({ dbPool, req, pageId, patch });
+        return res.status(200).json(
+          buildSuccessBody({
+            dryRun: req.effectiveDryRun,
+            requestId: req.requestId,
+            data,
+          })
+        );
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
   const notImplemented = (_req, _res, next) =>
-    next(new AppError(501, 'NOT_IMPLEMENTED', 'Module pages sẽ được cài đặt ở Bước (e) & (f)'));
+    next(new AppError(501, 'NOT_IMPLEMENTED', 'Endpoint mở rộng của pages sẽ cài đặt ở đợt sau'));
 
-  router.get('/', notImplemented);
-  router.get('/:pageId', notImplemented);
-  router.patch('/:pageId/config', notImplemented);
-  router.post('/:pageId/resume', notImplemented);
-  router.post('/:pageId/reconcile-posts', notImplemented);
-  router.post('/:pageId/webhook-subscribe', notImplemented);
-  router.delete('/:pageId/webhook-subscribe', notImplemented);
+  router.post('/:pageId/resume', requireAuth, requireCsrfAndOrigin, requireAdmin, notImplemented);
+  router.post(
+    '/:pageId/reconcile-posts',
+    requireAuth,
+    requireCsrfAndOrigin,
+    requireAdmin,
+    notImplemented
+  );
+  router.post(
+    '/:pageId/webhook-subscribe',
+    requireAuth,
+    requireCsrfAndOrigin,
+    requireAdmin,
+    notImplemented
+  );
+  router.delete(
+    '/:pageId/webhook-subscribe',
+    requireAuth,
+    requireCsrfAndOrigin,
+    requireAdmin,
+    notImplemented
+  );
 
-  return { router };
+  return { router, queueAdapter };
 }

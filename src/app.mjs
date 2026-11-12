@@ -17,7 +17,7 @@ import {
 } from './middleware/security.mjs';
 import { createAlertsRouter } from './modules/alerts/index.mjs';
 import { createAuditRouter } from './modules/audit/index.mjs';
-import { createAuthRouter } from './modules/auth/index.mjs';
+import { createAuthRouter, createDbSessionResolver } from './modules/auth/index.mjs';
 import { createBulkRouter } from './modules/bulk/index.mjs';
 import { createInsightsRouter } from './modules/insights/index.mjs';
 import { createMediaRouter } from './modules/media/index.mjs';
@@ -32,6 +32,8 @@ export function createApp({
   dbPool = null,
   queueAdapter = null,
   sessionResolver = null,
+  graphClient = null,
+  fetchImpl = undefined,
 }) {
   const app = express();
   app.disable('x-powered-by');
@@ -117,16 +119,65 @@ export function createApp({
   app.use((req, res, next) => (req._body ? next() : standardJsonParser(req, res, next)));
 
   // 6. Đăng ký 10 module nghiệp vụ còn lại dưới `/api/v1`
-  const authModule = createAuthRouter({ config, dbPool, sessionResolver });
-  const oauthModule = createOauthRouter({ config, dbPool, sessionResolver });
-  const pagesModule = createPagesRouter({ config, dbPool, queueAdapter, sessionResolver });
-  const postsModule = createPostsRouter({ config, dbPool, queueAdapter, sessionResolver });
-  const mediaModule = createMediaRouter({ config, dbPool, sessionResolver });
-  const bulkModule = createBulkRouter({ config, dbPool, queueAdapter, sessionResolver });
-  const insightsModule = createInsightsRouter({ config, dbPool, queueAdapter, sessionResolver });
-  const usersModule = createUsersRouter({ config, dbPool, sessionResolver });
-  const alertsModule = createAlertsRouter({ config, dbPool, sessionResolver });
-  const auditModule = createAuditRouter({ config, dbPool, sessionResolver });
+  const resolvedSessionResolver =
+    sessionResolver || (dbPool ? createDbSessionResolver({ dbPool, config }) : null);
+
+  const authModule = createAuthRouter({
+    config,
+    dbPool,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const oauthModule = createOauthRouter({
+    config,
+    dbPool,
+    sessionResolver: resolvedSessionResolver,
+    graphClient,
+    fetchImpl,
+  });
+  const pagesModule = createPagesRouter({
+    config,
+    dbPool,
+    queueAdapter,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const postsModule = createPostsRouter({
+    config,
+    dbPool,
+    queueAdapter,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const mediaModule = createMediaRouter({
+    config,
+    dbPool,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const bulkModule = createBulkRouter({
+    config,
+    dbPool,
+    queueAdapter,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const insightsModule = createInsightsRouter({
+    config,
+    dbPool,
+    queueAdapter,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const usersModule = createUsersRouter({
+    config,
+    dbPool,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const alertsModule = createAlertsRouter({
+    config,
+    dbPool,
+    sessionResolver: resolvedSessionResolver,
+  });
+  const auditModule = createAuditRouter({
+    config,
+    dbPool,
+    sessionResolver: resolvedSessionResolver,
+  });
 
   app.use('/api/v1/auth', authModule.router);
   app.use('/api/v1', oauthModule.router);

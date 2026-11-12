@@ -21,10 +21,10 @@ Hệ thống quản lý nhiều Facebook Page của một tài khoản chính v�
 - Điểm chưa chắc về phiên bản/quyền/metric của Meta: ghi "cần đối chiếu tài liệu Meta".
 
 ## Tiến độ
-- (a) kiến trúc: xong. (b) schema: xong. (c) API spec: xong. (d) khung dự án: xong.
+- (a) kiến trúc: xong. (b) schema: xong. (c) API spec: xong. (d) khung dự án (+ đồng bộ mã lỗi/disk cleanup): xong. (e) Đợt 1 (`auth`, `oauth`, `pages`, `crypto`, `graph-client`): xong.
 
 ## Việc đang chờ
-- Chờ duyệt kết quả bước (d) để sang bước (e).
+- Chờ duyệt Đợt 1 để sang Đợt 2 (`media`, `posts`, `bulk`, `users`, ...).
 
 ## Quy tắc tiết kiệm quota
 - Không đọc lại toàn bộ api_spec.md; dùng grep tìm đúng mục rồi đọc đoạn cần thiết.

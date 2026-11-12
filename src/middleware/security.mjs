@@ -144,7 +144,7 @@ export function corsAllowlistMiddleware(config) {
     return next(
       new AppError(
         403,
-        'ORIGIN_MISMATCH',
+        'CORS_ORIGIN_DENIED',
         'Origin của request không nằm trong danh sách CORS_ALLOWED_ORIGINS'
       )
     );
@@ -223,7 +223,7 @@ export function createRequireAuth({ config, sessionResolver }) {
         throw new AppError(401, 'UNAUTHORIZED', 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn');
       }
       if (!authContext.user.is_active) {
-        throw new AppError(403, 'USER_INACTIVE', 'Tài khoản đã bị vô hiệu hóa');
+        throw new AppError(403, 'USER_DEACTIVATED', 'Tài khoản đã bị vô hiệu hóa');
       }
 
       req.authTransport = authTransport;
@@ -279,7 +279,7 @@ export function createRequireCsrfAndOrigin(config) {
       return next(
         new AppError(
           403,
-          'ORIGIN_MISMATCH',
+          'CORS_ORIGIN_DENIED',
           'Origin hoặc Referer không khớp với CORS_ALLOWED_ORIGINS'
         )
       );
@@ -288,7 +288,7 @@ export function createRequireCsrfAndOrigin(config) {
     const csrfHeader = req.headers['x-csrf-token'];
     if (typeof csrfHeader !== 'string' || !csrfHeader.trim() || !req.session?.id) {
       return next(
-        new AppError(403, 'CSRF_INVALID', 'Thiếu hoặc sai header X-CSRF-Token')
+        new AppError(403, 'CSRF_TOKEN_INVALID', 'Thiếu hoặc sai header X-CSRF-Token')
       );
     }
 
@@ -301,7 +301,7 @@ export function createRequireCsrfAndOrigin(config) {
       !crypto.timingSafeEqual(actualBuf, expectedBuf)
     ) {
       return next(
-        new AppError(403, 'CSRF_INVALID', 'Token X-CSRF-Token không hợp lệ')
+        new AppError(403, 'CSRF_TOKEN_INVALID', 'Token X-CSRF-Token không hợp lệ')
       );
     }
 
@@ -375,7 +375,7 @@ export function createRateLimiter({
       return next(
         new AppError(
           429,
-          'RATE_LIMIT_EXCEEDED',
+          'RATE_LIMITED',
           `Vượt quá giới hạn tần suất cho phép (${maxRequests} requests / ${Math.round(windowMs / 1000)}s)`
         )
       );
@@ -428,7 +428,7 @@ export function requireAnyPagePermission(flagName = 'can_create_post') {
       return next(
         new AppError(
           403,
-          'PAGE_PERMISSION_DENIED',
+          'PAGE_ACCESS_DENIED',
           `Tài khoản sub_user cần quyền ${flagName}=true trên ít nhất 1 Page`
         )
       );
@@ -503,20 +503,20 @@ export function createMediaUploadMulter(config) {
   }).single('file');
 
   return function runDiskUpload(req, res, next) {
-    upload(req, res, (err) => {
-      // Dọn file tạm nếu client ngắt kết nối sớm trước khi hoàn tất phản hồi
-      const cleanupOnDisconnect = () => {
-        if (req.file?.path && !req.mediaFilePersisted) {
-          void safeUnlinkTempFile(req.file.path);
-        }
-      };
-      req.once('aborted', cleanupOnDisconnect);
-      res.once('close', () => {
-        if (!res.writableFinished) {
-          cleanupOnDisconnect();
-        }
-      });
+    // Đăng ký lắng nghe ngắt kết nối sớm TRƯỚC khi gọi multer stream ghi file tạm
+    const cleanupOnDisconnect = () => {
+      if (req.file?.path && !req.mediaFilePersisted) {
+        void safeUnlinkTempFile(req.file.path);
+      }
+    };
+    req.once('aborted', cleanupOnDisconnect);
+    res.once('close', () => {
+      if (!res.writableFinished) {
+        cleanupOnDisconnect();
+      }
+    });
 
+    upload(req, res, (err) => {
       if (err) {
         if (req.file?.path && !req.mediaFilePersisted) {
           void safeUnlinkTempFile(req.file.path).finally(() => next(err));
@@ -555,7 +555,7 @@ export function createVerifyMediaMagicBytesAndLimits(config) {
         await safeUnlinkTempFile(tempPath);
         throw new AppError(
           400,
-          'INVALID_MEDIA_TYPE',
+          'UNSUPPORTED_MEDIA_TYPE',
           'Định dạng file thực tế (magic bytes) không phải ảnh hoặc video hợp lệ'
         );
       }
@@ -567,7 +567,7 @@ export function createVerifyMediaMagicBytesAndLimits(config) {
         await safeUnlinkTempFile(tempPath);
         throw new AppError(
           413,
-          'IMAGE_TOO_LARGE',
+          'MEDIA_FILE_TOO_LARGE',
           `Dung lượng ảnh (${req.file.size} bytes) vượt quá giới hạn ${config.MAX_IMAGE_SIZE_BYTES} bytes`
         );
       }
@@ -579,7 +579,7 @@ export function createVerifyMediaMagicBytesAndLimits(config) {
         await safeUnlinkTempFile(tempPath);
         throw new AppError(
           413,
-          'VIDEO_TOO_LARGE',
+          'MEDIA_FILE_TOO_LARGE',
           `Dung lượng video (${req.file.size} bytes) vượt quá giới hạn ${config.MAX_VIDEO_SIZE_BYTES} bytes`
         );
       }
@@ -627,7 +627,7 @@ export function notFoundHandler(req, _res, next) {
   next(
     new AppError(
       404,
-      'NOT_FOUND',
+      'RESOURCE_NOT_FOUND',
       `Không tìm thấy endpoint: ${req.method} ${req.originalUrl}`
     )
   );
@@ -650,7 +650,7 @@ export function errorHandler(err, req, res, _next) {
   if (err && err.name === 'MulterError') {
     const isSizeError = err.code === 'LIMIT_FILE_SIZE';
     const statusCode = isSizeError ? 413 : 400;
-    const code = isSizeError ? 'PAYLOAD_TOO_LARGE' : 'UPLOAD_ERROR';
+    const code = isSizeError ? 'MEDIA_FILE_TOO_LARGE' : 'UPLOAD_ERROR';
     return res.status(statusCode).json(
       buildErrorBody({
         dryRun,
@@ -706,7 +706,7 @@ export function errorHandler(err, req, res, _next) {
     buildErrorBody({
       dryRun,
       requestId,
-      code: 'INTERNAL_SERVER_ERROR',
+      code: 'INTERNAL_ERROR',
       message: 'Lỗi hệ thống nội bộ',
     })
   );

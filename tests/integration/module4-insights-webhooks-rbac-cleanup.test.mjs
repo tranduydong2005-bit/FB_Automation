@@ -16,7 +16,10 @@ import {
   QUEUE_NAMES,
 } from '../../src/infra/queue.mjs';
 import { runCleanupExpiredJob } from '../../src/modules/cleanup/worker.mjs';
-import { registerInsightsWorkers } from '../../src/modules/insights/service.mjs';
+import {
+  processPageInsightsCollectJob,
+  registerInsightsWorkers,
+} from '../../src/modules/insights/service.mjs';
 import {
   processWebhookEventJob,
   registerWebhookWorkers,
@@ -54,6 +57,7 @@ function makeTestConfig(overrides = {}) {
     MAX_VIDEO_SIZE_BYTES: '2097152',
     MAX_CONCURRENT_UPLOADS: '2',
     MAX_BULK_TARGET_PAGES: '50',
+    PUBLIC_BASE_URL: 'https://public-fb.example.com/',
     ...overrides,
   });
 }
@@ -147,7 +151,11 @@ describe('Integration Test (fb_automation_test): Module 4 Insights, Webhooks, Us
             data: requestedMetrics.map((m) => ({
               name: m,
               period: 'lifetime',
-              values: [{ value: m === 'post_media_view' ? 1234 : 500 }],
+              values: [
+                {
+                  value: m === 'post_total_media_view_unique' ? 2345 : m === 'post_media_view' ? 1234 : 500,
+                },
+              ],
             })),
           }),
           { status: 200 }
@@ -446,6 +454,63 @@ describe('Integration Test (fb_automation_test): Module 4 Insights, Webhooks, Us
     const summaryAll = await summaryAllRes.json();
     assert.equal(summaryAll.data.include_dry_run, true);
     assert.equal(summaryAll.data.summary.total_snapshots, 2);
+
+    // Kiểm tra ưu tiên post_total_media_view_unique & cron bỏ qua dry_run khi DRY_RUN=false
+    await pool.query(
+      `UPDATE fb_pages
+       SET configured_insight_metrics = ARRAY['post_media_view', 'post_total_media_view_unique']
+       WHERE id = $1`,
+      [pageId]
+    );
+    const dryRunPublishedTargetId = (
+      await pool.query(
+        `INSERT INTO post_targets (
+           post_id, page_id, rendered_message, content_hash, idempotency_key, status, is_dry_run, fb_post_id, published_at
+         ) VALUES ($1, $2, 'Dry Published', $3, $4, 'published', TRUE, NULL, NOW())
+         RETURNING id`,
+        [postId, pageId, sha256Hex('mod4_dry_pub'), sha256Hex('mod4_idem_dry_pub')]
+      )
+    ).rows[0].id;
+
+    const cronGraphClient = createGraphClient({
+      config,
+      fetchImpl: async (u) => {
+        if (String(u).includes('/insights')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { name: 'post_media_view', period: 'lifetime', values: [{ value: 1234 }] },
+                { name: 'post_total_media_view_unique', period: 'lifetime', values: [{ value: 2345 }] },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            reactions: { summary: { total_count: 10 } },
+            comments: { summary: { total_count: 2 } },
+            shares: { count: 1 },
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    const cronResult = await processPageInsightsCollectJob({
+      dbPool: pool,
+      config,
+      graphClient: cronGraphClient,
+      job: { data: {} },
+    });
+    assert.equal(
+      cronResult.results.some((r) => r.post_target_id === dryRunPublishedTargetId),
+      false,
+      'Cron không kèm pageId khi DRY_RUN=false phải bỏ qua target is_dry_run=TRUE'
+    );
+    const realCronItem = cronResult.results.find((r) => r.post_target_id === publishedTargetId);
+    assert.ok(realCronItem?.snapshot);
+    assert.equal(realCronItem.snapshot.reach_metric_name, 'post_total_media_view_unique');
+    assert.equal(realCronItem.snapshot.reach_count, 2345);
   });
 
   it('2. Nhóm g.5 Webhooks & Callbacks: GET verify text/plain, POST X-Hub-Signature-256 32B, dedup, failed 90d, subscribe/unsubscribe & signed_request', async () => {
@@ -642,8 +707,11 @@ describe('Integration Test (fb_automation_test): Module 4 Insights, Webhooks, Us
     });
     assert.equal(delRes.status, 200);
     const delBody = await delRes.json();
-    assert.ok(delBody.url);
     assert.match(delBody.confirmation_code, /^[a-f0-9]{32}$/);
+    assert.equal(
+      delBody.url,
+      `https://public-fb.example.com/api/v1/webhooks/facebook/data-deletion/${delBody.confirmation_code}`
+    );
 
     const statusRes = await fetch(
       `${baseUrl}/api/v1/webhooks/facebook/data-deletion/${delBody.confirmation_code}`

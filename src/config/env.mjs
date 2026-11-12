@@ -163,6 +163,24 @@ export const EnvConfigSchema = z
       .string()
       .trim()
       .min(8, 'WEBHOOK_VERIFY_TOKEN tối thiểu 8 ký tự'),
+    PUBLIC_BASE_URL: z
+      .string()
+      .trim()
+      .url('PUBLIC_BASE_URL phải là URL hợp lệ')
+      .refine((u) => {
+        try {
+          const parsed = new URL(u);
+          return (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            !parsed.search &&
+            !parsed.hash
+          );
+        } catch {
+          return false;
+        }
+      }, 'PUBLIC_BASE_URL chỉ nhận http:// hoặc https:// và không chứa query/hash')
+      .transform((u) => u.replace(/\/+$/, ''))
+      .optional(),
 
     MEDIA_STORAGE_DIR: z
       .string()

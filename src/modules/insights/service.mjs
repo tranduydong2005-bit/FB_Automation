@@ -16,8 +16,9 @@ import { GraphApiError } from '../../infra/graph-client.mjs';
 import { QUEUE_NAMES } from '../../infra/queue.mjs';
 
 const PREFERRED_REACH_METRICS = Object.freeze([
-  'post_impressions_unique',
+  'post_total_media_view_unique',
   'post_media_view',
+  'post_impressions_unique',
   'post_impressions',
 ]);
 
@@ -372,6 +373,7 @@ export async function processPageInsightsCollectJob({
   }
 
   // Thu thập theo Page (hoặc tất cả Page active nếu cron kích hoạt không kèm pageId)
+  const onlyRealFilter = config?.DRY_RUN === true ? '' : 'AND pt.is_dry_run = FALSE';
   const targetQuery = data.pageId
     ? `SELECT id FROM post_targets
        WHERE page_id = $1 AND status = 'published'
@@ -380,7 +382,7 @@ export async function processPageInsightsCollectJob({
     : `SELECT pt.id
        FROM post_targets pt
        INNER JOIN fb_pages fp ON fp.id = pt.page_id
-       WHERE fp.status = 'active' AND pt.status = 'published'
+       WHERE fp.status = 'active' AND pt.status = 'published' ${onlyRealFilter}
        ORDER BY pt.published_at DESC NULLS LAST
        LIMIT 50`;
 

@@ -496,7 +496,11 @@ export async function handleMetaDeauthorize({ dbPool, config, req, signedRequest
   return result;
 }
 
-function resolvePublicStatusUrl(req, confirmationCode) {
+function resolvePublicStatusUrl(req, confirmationCode, config = null) {
+  const configuredBase = typeof config?.PUBLIC_BASE_URL === 'string' ? config.PUBLIC_BASE_URL.trim() : '';
+  if (configuredBase) {
+    return `${configuredBase.replace(/\/+$/, '')}/api/v1/webhooks/facebook/data-deletion/${confirmationCode}`;
+  }
   const hostHeader = req.get('host');
   const proto = req.protocol === 'https' ? 'https' : 'http';
   if (typeof hostHeader === 'string' && HOST_HEADER_RE.test(hostHeader.trim())) {
@@ -513,7 +517,7 @@ export async function handleMetaDataDeletion({ dbPool, config, req, signedReques
   const payload = parseAndVerifySignedRequest(signedRequest, config.FB_APP_SECRET);
   const fbUserId = payload.user_id ? String(payload.user_id) : null;
   const confirmationCode = crypto.randomBytes(16).toString('hex');
-  const statusUrl = resolvePublicStatusUrl(req, confirmationCode);
+  const statusUrl = resolvePublicStatusUrl(req, confirmationCode, config);
   const ip = extractClientIp(req);
   const userAgent = extractSafeUserAgent(req);
 

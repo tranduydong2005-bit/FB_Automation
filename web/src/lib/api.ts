@@ -13,6 +13,7 @@ import type {
   MediaAsset,
   MediaStatus,
   MediaType,
+  PageFacebookPostsData,
   PageGroup,
   PageInsightsSummaryData,
   PagePermissionSummary,
@@ -378,6 +379,17 @@ export const pagesApi = {
         method: 'DELETE',
         idempotencyKey: true,
       }
+    );
+  },
+
+  listFacebookPosts(pageId: string, params: { limit?: number; after?: string } = {}) {
+    const sp = new URLSearchParams();
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.after) sp.set('after', params.after);
+    const qs = sp.toString();
+    return apiFetch<PageFacebookPostsData>(
+      `/api/v1/pages/${encodeURIComponent(pageId)}/facebook-posts${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
     );
   },
 };

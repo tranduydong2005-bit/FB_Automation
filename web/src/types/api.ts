@@ -441,3 +441,21 @@ export interface AuditLogDto {
   metadata: Record<string, unknown>;
   created_at: string;
 }
+
+export interface FacebookPagePostDto {
+  id: string;
+  message: string | null;
+  created_time: string | null;
+  permalink_url: string | null;
+  full_picture: string | null;
+}
+
+export interface PageFacebookPostsData {
+  items: FacebookPagePostDto[];
+  pagination: {
+    limit: number;
+    has_more: boolean;
+    next_cursor: string | null;
+  };
+  simulated_dry_run: boolean;
+}

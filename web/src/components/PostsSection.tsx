@@ -57,17 +57,29 @@ const POST_STATUS_OPTIONS: Array<{ value: '' | PostStatus; label: string }> = [
   { value: 'cancelled', label: 'Đã hủy (cancelled)' },
 ];
 
+export interface DraftPrefillInput {
+  key: number;
+  message: string;
+  title?: string;
+}
+
 export function PostsSection({
   fixedPageId,
   fixedPageName,
   showHeader = true,
   createSignal = 0,
+  onCreateSignalConsumed,
+  draftPrefill = null,
+  onDraftPrefillConsumed,
   refreshSignal = 0,
 }: {
   fixedPageId?: string;
   fixedPageName?: string;
   showHeader?: boolean;
   createSignal?: number;
+  onCreateSignalConsumed?: () => void;
+  draftPrefill?: DraftPrefillInput | null;
+  onDraftPrefillConsumed?: () => void;
   refreshSignal?: number;
 }) {
   const { dryRun } = useAuth();
@@ -200,30 +212,50 @@ export function PostsSection({
     return posts.filter((p) => p.post_type === typeFilter);
   }, [posts, typeFilter]);
 
-  const openCreateModal = useCallback(async () => {
-    setErrorMsg(null);
-    setFeedback(null);
-    setEditingPostId(null);
-    setEditingPostStatus(null);
-    setTitle('');
-    setPostType('text');
-    setBaseMessage('');
-    setLinkUrl('');
-    setMediaAssetIds([]);
-    setDedupWindowHours(24);
-    setSelectedPageIds(fixedPageId ? [fixedPageId] : []);
-    setPageVariants({});
-    setEditorOpen(true);
-    await refreshMediaCatalog();
-  }, [fixedPageId, refreshMediaCatalog]);
+  const openCreateModal = useCallback(
+    async (prefill?: { message?: string; title?: string }) => {
+      setErrorMsg(null);
+      setFeedback(null);
+      setEditingPostId(null);
+      setEditingPostStatus(null);
+      setTitle(prefill?.title ?? '');
+      setPostType('text');
+      setBaseMessage(prefill?.message ?? '');
+      setLinkUrl('');
+      setMediaAssetIds([]);
+      setDedupWindowHours(24);
+      setSelectedPageIds(fixedPageId ? [fixedPageId] : []);
+      setPageVariants({});
+      setEditorOpen(true);
+      await refreshMediaCatalog();
+    },
+    [fixedPageId, refreshMediaCatalog]
+  );
 
-  const lastCreateSignalRef = useRef(createSignal);
+  const lastCreateSignalRef = useRef(0);
   useEffect(() => {
+    if (createSignal === 0) {
+      lastCreateSignalRef.current = 0;
+      return;
+    }
     if (createSignal > 0 && createSignal !== lastCreateSignalRef.current) {
       lastCreateSignalRef.current = createSignal;
       void openCreateModal();
+      onCreateSignalConsumed?.();
     }
-  }, [createSignal, openCreateModal]);
+  }, [createSignal, openCreateModal, onCreateSignalConsumed]);
+
+  const lastPrefillKeyRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (draftPrefill && draftPrefill.key !== lastPrefillKeyRef.current) {
+      lastPrefillKeyRef.current = draftPrefill.key;
+      void openCreateModal({
+        message: draftPrefill.message,
+        title: draftPrefill.title,
+      });
+      onDraftPrefillConsumed?.();
+    }
+  }, [draftPrefill, openCreateModal, onDraftPrefillConsumed]);
 
   async function openEditModal(post: PostDto) {
     setErrorMsg(null);

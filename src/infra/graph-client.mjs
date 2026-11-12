@@ -707,13 +707,25 @@ export function createGraphClient({
   }
 
   /**
-   * Lấy danh sách bài đã đăng gần đây trên Page để đối soát (`GET /{page-id}/published_posts`).
+   * Lấy danh sách bài đã đăng trên Page (`GET /{page-id}/published_posts`),
+   * hỗ trợ phân trang cursor `after` và trả về `{ items, paging }`.
+   * Lưu ý: danh sách fields (`id,message,created_time,permalink_url,full_picture`) cần đối chiếu tài liệu Meta
+   * theo phiên bản Graph API thực tế (một số loại bài/quyền có thể không trả về `full_picture`).
    */
-  async function listPublishedPosts({ fbPageId, pageAccessToken, limit = 10 }) {
+  async function listPublishedPosts({
+    fbPageId,
+    pageAccessToken,
+    limit = 10,
+    after = undefined,
+    signal = undefined,
+  }) {
     const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
     const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPageId))}/published_posts`);
-    url.searchParams.set('fields', 'id,message,created_time,permalink_url');
+    url.searchParams.set('fields', 'id,message,created_time,permalink_url,full_picture');
     url.searchParams.set('limit', String(limit));
+    if (after) {
+      url.searchParams.set('after', String(after));
+    }
     url.searchParams.set('appsecret_proof', proof);
 
     const payload = await requestJson({
@@ -723,9 +735,35 @@ export function createGraphClient({
         Authorization: `Bearer ${pageAccessToken}`,
       },
       logLabel: 'GET /{page-id}/published_posts',
+      signal,
     });
 
-    return Array.isArray(payload.data) ? payload.data : [];
+    const items = Array.isArray(payload?.data) ? payload.data : [];
+    const pagingObj = payload?.paging && typeof payload.paging === 'object' ? payload.paging : null;
+    const hasNextUrl = typeof pagingObj?.next === 'string' && pagingObj.next.trim().length > 0;
+    const rawAfter =
+      typeof pagingObj?.cursors?.after === 'string' && pagingObj.cursors.after.trim().length > 0
+        ? pagingObj.cursors.after.trim()
+        : null;
+    let nextFromUrl = null;
+    if (!rawAfter && hasNextUrl) {
+      try {
+        nextFromUrl = new URL(pagingObj.next).searchParams.get('after') || null;
+      } catch {
+        nextFromUrl = null;
+      }
+    }
+    const nextCursor = rawAfter || nextFromUrl;
+    const nextExplicitlyFalse = pagingObj !== null && 'next' in pagingObj && !pagingObj.next;
+    const hasMore = items.length > 0 && !nextExplicitlyFalse && Boolean(hasNextUrl || nextCursor);
+
+    return {
+      items,
+      paging: {
+        next_cursor: hasMore ? nextCursor : null,
+        has_more: hasMore,
+      },
+    };
   }
 
   /**

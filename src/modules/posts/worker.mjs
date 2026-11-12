@@ -392,11 +392,16 @@ export async function reconcileTargetsForPage({
     config.ENCRYPTION_KEYS_JSON
   );
 
-  const publishedPosts = await graphClient.listPublishedPosts({
+  const publishedRes = await graphClient.listPublishedPosts({
     fbPageId: page.fb_page_id,
     pageAccessToken,
     limit: 15,
   });
+  const publishedPosts = Array.isArray(publishedRes)
+    ? publishedRes
+    : Array.isArray(publishedRes?.items)
+      ? publishedRes.items
+      : [];
 
   const needsScheduledCheck = targetsRes.rows.some(
     (t) => t.schedule_mode === 'fb_native'

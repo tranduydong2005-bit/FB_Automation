@@ -727,3 +727,119 @@ export async function unsubscribePageWebhookForAdmin({
     graph_response: graphResult,
   };
 }
+
+/**
+ * Đọc trực tiếp các bài viết đã đăng trên Facebook của 1 Page (`GET /api/v1/pages/:pageId/facebook-posts`).
+ * - Kiểm tra quyền truy cập Page cho `sub_user` qua `user_page_permissions`.
+ * - Khi `config.DRY_RUN === true`: không gọi mạng ra Facebook, trả về mảng rỗng với `simulated_dry_run: true`.
+ * - Khi `config.DRY_RUN === false`: kiểm tra Page không `revoked`/`reauth_required`, giải mã token và gọi `graphClient.listPublishedPosts`.
+ */
+export async function listPageFacebookPostsForUser({
+  dbPool,
+  config,
+  graphClient,
+  user,
+  pageId,
+  limit = 20,
+  after = undefined,
+}) {
+  const pageRes = await dbPool.query(
+    `SELECT
+       id,
+       fb_page_id,
+       page_name,
+       status,
+       token_status,
+       encrypted_page_token,
+       encryption_key_id,
+       encryption_iv,
+       encryption_auth_tag
+     FROM fb_pages
+     WHERE id = $1
+     LIMIT 1`,
+    [pageId]
+  );
+
+  const page = pageRes.rows[0];
+  if (!page) {
+    throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page yêu cầu');
+  }
+
+  if (user.role === 'sub_user') {
+    const permRes = await dbPool.query(
+      `SELECT 1
+       FROM user_page_permissions
+       WHERE user_id = $1 AND page_id = $2
+       LIMIT 1`,
+      [user.id, pageId]
+    );
+    if (permRes.rowCount === 0) {
+      throw new AppError(403, 'PAGE_ACCESS_DENIED', 'Bạn không có quyền truy cập Page này');
+    }
+  }
+
+  if (config.DRY_RUN) {
+    return {
+      items: [],
+      pagination: {
+        limit,
+        has_more: false,
+        next_cursor: null,
+      },
+      simulated_dry_run: true,
+    };
+  }
+
+  if (page.status === 'revoked' || page.token_status === 'revoked') {
+    throw new AppError(409, 'PAGE_REVOKED', 'Page đã bị thu hồi quyền trên Facebook');
+  }
+  if (
+    page.status === 'reauth_required' ||
+    page.token_status === 'reauth_required' ||
+    !page.encrypted_page_token
+  ) {
+    throw new AppError(409, 'PAGE_REAUTH_REQUIRED', 'Page cần xác thực lại token OAuth');
+  }
+
+  const pageAccessToken = decryptToken(
+    {
+      ciphertext: page.encrypted_page_token,
+      keyId: page.encryption_key_id,
+      iv: page.encryption_iv,
+      authTag: page.encryption_auth_tag,
+    },
+    config.ENCRYPTION_KEYS_JSON
+  );
+
+  const graphRes = await graphClient.listPublishedPosts({
+    fbPageId: page.fb_page_id,
+    pageAccessToken,
+    limit,
+    after,
+  });
+
+  const rawItems = Array.isArray(graphRes)
+    ? graphRes
+    : Array.isArray(graphRes?.items)
+      ? graphRes.items
+      : [];
+
+  const items = rawItems.map((post) => ({
+    id: post.id,
+    message: typeof post.message === 'string' ? post.message : null,
+    created_time: post.created_time ?? null,
+    permalink_url: post.permalink_url ?? null,
+    full_picture: post.full_picture ?? null,
+  }));
+
+  const paging = graphRes?.paging || {};
+  return {
+    items,
+    pagination: {
+      limit,
+      has_more: Boolean(paging.has_more),
+      next_cursor: paging.next_cursor ?? null,
+    },
+    simulated_dry_run: false,
+  };
+}

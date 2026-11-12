@@ -805,5 +805,155 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     assert.equal(updatedPage2.is_auto_post_enabled, false);
     assert.equal(updatedPage2.pause_reason, 'TOKEN_EXPIRED_190');
     assert.ok(updatedPage2.paused_at);
+
+    // 3j. GET /api/v1/pages/:pageId/facebook-posts: RBAC, Validation, DRY_RUN & LIVE (mock Graph API)
+    const fbDeniedRes = await fetch(`${baseUrl}/api/v1/pages/${page2Id}/facebook-posts`, {
+      headers: { Authorization: `Bearer ${subToken}` },
+    });
+    assert.equal(fbDeniedRes.status, 403);
+    assert.equal((await fbDeniedRes.json()).error.code, 'PAGE_ACCESS_DENIED');
+
+    const fbInvalidLimitRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/facebook-posts?limit=99`, {
+      headers: { Authorization: `Bearer ${admin1Token}` },
+    });
+    assert.equal(fbInvalidLimitRes.status, 400);
+    assert.equal((await fbInvalidLimitRes.json()).error.code, 'VALIDATION_ERROR');
+
+    const fbDryRunRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/facebook-posts`, {
+      headers: { Authorization: `Bearer ${subToken}` },
+    });
+    assert.equal(fbDryRunRes.status, 200);
+    const fbDryRunBody = await fbDryRunRes.json();
+    assert.equal(fbDryRunBody.dry_run, true);
+    assert.equal(fbDryRunBody.data.simulated_dry_run, true);
+    assert.deepEqual(fbDryRunBody.data.items, []);
+    assert.deepEqual(fbDryRunBody.data.pagination, {
+      limit: 20,
+      has_more: false,
+      next_cursor: null,
+    });
+
+    // Server LIVE (DRY_RUN=false) với mockFetch offline để test đọc bài cũ từ Graph API & phân trang cursor
+    const liveGraphCalls = [];
+    const liveApp = createApp({
+      config: makeIntegrationConfig({ DRY_RUN: 'false' }),
+      dbPool: pool,
+      fetchImpl: async (url, init) => {
+        const u = new URL(String(url));
+        liveGraphCalls.push({ url: String(url), auth: init?.headers?.Authorization });
+        if (u.pathname.endsWith(`/${testPrefix}_fb_page_1/published_posts`)) {
+          const after = u.searchParams.get('after');
+          if (!after) {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: `${testPrefix}_fb_page_1_post_1`,
+                    message: 'Bài viết cũ trên Facebook #1',
+                    created_time: '2026-10-10T09:00:00+0000',
+                    permalink_url: 'https://www.facebook.com/page1/posts/1',
+                    full_picture: 'https://scontent.example.com/old1.jpg',
+                  },
+                  {
+                    id: `${testPrefix}_fb_page_1_post_2`,
+                    message: 'Bài viết cũ trên Facebook #2',
+                    created_time: '2026-10-09T09:00:00+0000',
+                    permalink_url: 'https://www.facebook.com/page1/posts/2',
+                  },
+                ],
+                paging: {
+                  cursors: { after: 'fb_posts_cur_2' },
+                  next: 'https://graph.facebook.com/v22.0/next?after=fb_posts_cur_2',
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: `${testPrefix}_fb_page_1_post_3`,
+                  message: 'Bài viết cũ trang 2',
+                  created_time: '2026-10-01T09:00:00+0000',
+                  permalink_url: 'https://www.facebook.com/page1/posts/3',
+                },
+              ],
+              paging: { next: null },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 500 });
+      },
+    });
+    const liveServer = await new Promise((resolve) => {
+      const srv = liveApp.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+    const liveBaseUrl = `http://127.0.0.1:${liveServer.address().port}`;
+    try {
+      // Page bị revoked -> 409 PAGE_REVOKED
+      const revokedFbRes = await fetch(`${liveBaseUrl}/api/v1/pages/${revokedPageRow.id}/facebook-posts`, {
+        headers: { Authorization: `Bearer ${admin1Token}` },
+      });
+      assert.equal(revokedFbRes.status, 409);
+      assert.equal((await revokedFbRes.json()).error.code, 'PAGE_REVOKED');
+
+      // Page bị reauth_required -> 409 PAGE_REAUTH_REQUIRED
+      const reauthFbRes = await fetch(`${liveBaseUrl}/api/v1/pages/${page2Id}/facebook-posts`, {
+        headers: { Authorization: `Bearer ${admin1Token}` },
+      });
+      assert.equal(reauthFbRes.status, 409);
+      assert.equal((await reauthFbRes.json()).error.code, 'PAGE_REAUTH_REQUIRED');
+
+      // Khôi phục page1 về trạng thái active/valid để kiểm tra đọc Graph API thật (qua mockFetch)
+      await pool.query(
+        `UPDATE fb_pages
+         SET status = 'active',
+             token_status = 'valid',
+             is_auto_post_enabled = TRUE,
+             pause_reason = NULL,
+             paused_at = NULL
+         WHERE id = $1`,
+        [page1Id]
+      );
+
+      // Page active + sub_user có quyền -> đọc trang 1 thành công
+      const livePage1Res = await fetch(
+        `${liveBaseUrl}/api/v1/pages/${page1Id}/facebook-posts?limit=2`,
+        { headers: { Authorization: `Bearer ${subToken}` } }
+      );
+      assert.equal(livePage1Res.status, 200);
+      const livePage1Body = await livePage1Res.json();
+      assert.equal(livePage1Body.dry_run, false);
+      assert.equal(livePage1Body.data.simulated_dry_run, false);
+      assert.equal(livePage1Body.data.items.length, 2);
+      assert.equal(livePage1Body.data.items[0].full_picture, 'https://scontent.example.com/old1.jpg');
+      assert.equal(livePage1Body.data.items[1].full_picture, null);
+      assert.deepEqual(livePage1Body.data.pagination, {
+        limit: 2,
+        has_more: true,
+        next_cursor: 'fb_posts_cur_2',
+      });
+      assert.equal(liveGraphCalls[0].auth, 'Bearer EAAG_page_token_1_v2');
+
+      // Đọc trang 2 theo after cursor
+      const livePage2Res = await fetch(
+        `${liveBaseUrl}/api/v1/pages/${page1Id}/facebook-posts?limit=2&after=fb_posts_cur_2`,
+        { headers: { Authorization: `Bearer ${subToken}` } }
+      );
+      assert.equal(livePage2Res.status, 200);
+      const livePage2Body = await livePage2Res.json();
+      assert.equal(livePage2Body.data.items.length, 1);
+      assert.equal(livePage2Body.data.items[0].id, `${testPrefix}_fb_page_1_post_3`);
+      assert.deepEqual(livePage2Body.data.pagination, {
+        limit: 2,
+        has_more: false,
+        next_cursor: null,
+      });
+      assert.equal(new URL(liveGraphCalls[1].url).searchParams.get('after'), 'fb_posts_cur_2');
+    } finally {
+      await new Promise((resolve) => liveServer.close(resolve));
+    }
   });
 });

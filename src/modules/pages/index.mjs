@@ -18,6 +18,7 @@ import { createDbSessionResolver } from '../auth/index.mjs';
 import { createGraphClient } from '../../infra/graph-client.mjs';
 import {
   getPageDetailsForUser,
+  listPageFacebookPostsForUser,
   listPagesForUser,
   reconcilePagePosts,
   resumePageAutoPost,
@@ -38,6 +39,13 @@ export const PageWebhookSubscribeBodySchema = z
       .max(20)
       .refine(hasUniqueElements, 'subscribed_fields không được trùng lặp')
       .default(['feed']),
+  })
+  .strict();
+
+export const ListPageFacebookPostsQuerySchema = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(50).default(20),
+    after: z.string().trim().min(1).max(512).optional(),
   })
   .strict();
 
@@ -175,6 +183,32 @@ export function createPagesRouter({
     try {
       const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
       const data = await getPageDetailsForUser({ dbPool, user: req.user, pageId });
+      return res.status(200).json(
+        buildSuccessBody({
+          dryRun: req.effectiveDryRun,
+          requestId: req.requestId,
+          data,
+        })
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // GET /api/v1/pages/:pageId/facebook-posts
+  router.get('/:pageId/facebook-posts', requireAuth, async (req, res, next) => {
+    try {
+      const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+      const query = parseWithSchema(ListPageFacebookPostsQuerySchema, req.query || {});
+      const data = await listPageFacebookPostsForUser({
+        dbPool,
+        config,
+        graphClient: resolvedGraphClient,
+        user: req.user,
+        pageId,
+        limit: query.limit,
+        after: query.after,
+      });
       return res.status(200).json(
         buildSuccessBody({
           dryRun: req.effectiveDryRun,

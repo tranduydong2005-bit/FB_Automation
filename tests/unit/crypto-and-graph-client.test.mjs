@@ -224,4 +224,91 @@ describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
       (err) => err instanceof GraphApiError && err.code === 'GRAPH_API_INVALID_PAGINATION_URL'
     );
   });
+
+  it('5. listPublishedPosts hỗ trợ after cursor, lấy full_picture và trả về { items, paging }', async () => {
+    const config = makeUnitConfig();
+    const calls = [];
+    const pageToken = 'EAAG_page_token_mock_xyz';
+    const expectedProof = computeAppSecretProof(pageToken, config.FB_APP_SECRET);
+
+    const client = createGraphClient({
+      config,
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), headers: init.headers });
+        const u = new URL(String(url));
+        const after = u.searchParams.get('after');
+
+        if (!after) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: '111_222',
+                  message: 'Bài viết cũ 1',
+                  created_time: '2026-10-01T10:00:00+0000',
+                  permalink_url: 'https://www.facebook.com/111/posts/222',
+                  full_picture: 'https://scontent.example.com/img1.jpg',
+                },
+              ],
+              paging: {
+                cursors: { before: 'b1', after: 'after_cursor_1' },
+                next: 'https://graph.facebook.com/v22.0/111/published_posts?after=after_cursor_1',
+              },
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: '111_333',
+                message: 'Bài viết cũ 2',
+                created_time: '2026-09-25T08:00:00+0000',
+                permalink_url: 'https://www.facebook.com/111/posts/333',
+              },
+            ],
+            paging: {
+              cursors: { before: 'b2', after: 'after_cursor_2' },
+            },
+          }),
+          { status: 200 }
+        );
+      },
+    });
+
+    const page1 = await client.listPublishedPosts({
+      fbPageId: '111',
+      pageAccessToken: pageToken,
+      limit: 5,
+    });
+    assert.equal(page1.items.length, 1);
+    assert.equal(page1.items[0].full_picture, 'https://scontent.example.com/img1.jpg');
+    assert.deepEqual(page1.paging, {
+      next_cursor: 'after_cursor_1',
+      has_more: true,
+    });
+
+    const url1 = new URL(calls[0].url);
+    assert.equal(url1.pathname, '/v22.0/111/published_posts');
+    assert.equal(url1.searchParams.get('fields'), 'id,message,created_time,permalink_url,full_picture');
+    assert.equal(url1.searchParams.get('limit'), '5');
+    assert.equal(url1.searchParams.get('after'), null);
+    assert.equal(url1.searchParams.get('appsecret_proof'), expectedProof);
+    assert.equal(calls[0].headers.Authorization, `Bearer ${pageToken}`);
+
+    const page2 = await client.listPublishedPosts({
+      fbPageId: '111',
+      pageAccessToken: pageToken,
+      limit: 5,
+      after: page1.paging.next_cursor,
+    });
+    assert.equal(page2.items.length, 1);
+    assert.equal(page2.items[0].id, '111_333');
+    // Có after cursor nhưng không có paging.next -> vẫn xác định has_more nếu paging không đặt next: null,
+    // kiểm tra trường after đã được truyền đúng lên URL query
+    const url2 = new URL(calls[1].url);
+    assert.equal(url2.searchParams.get('after'), 'after_cursor_1');
+  });
 });

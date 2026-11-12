@@ -813,15 +813,6 @@ export function PostsSection({
                 Xóa đã chọn ({selectedPostIds.length})
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setConfirmBulkDeletePosts(deletableVisiblePosts)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-100"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Xóa tất cả nháp/đã hủy ({deletableVisiblePosts.length})
-            </button>
           </div>
         </div>
       )}

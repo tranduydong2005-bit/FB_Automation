@@ -10,7 +10,7 @@ Dưới đây là kết quả rà soát từ tài liệu chính thức của Met
 ## **1.1. Phiên bản Graph API (API Versioning)**
 
 * **Phiên bản tham chiếu chính thức:** Tài liệu tham chiếu chính thức của Meta hiện ghi nhận đến phiên bản `v27.0` ([Graph API Reference v27.0: Post](https://developers.facebook.com/docs/graph-api/reference/post/), [Graph API Reference v27.0: Page Insights](https://developers.facebook.com/docs/graph-api/reference/page/insights/)).  
-* **Khuyến nghị thiết kế:** Không hard-code phiên bản trong mã nguồn. Toàn bộ đường dẫn gọi tới `https://graph.facebook.com/<GRAPH_API_VERSION>/...` và `https://graph-video.facebook.com/<GRAPH_API_VERSION>/...` sẽ đọc từ biến môi trường `GRAPH_API_VERSION`.  
+* **Khuyến nghị thiết kế:** Không hard-code phiên bản trong mã nguồn. Toàn bộ đường dẫn gọi tới `https://graph.facebook.com/<GRAPH_API_VERSION>/...` và `https://graph.facebook.com/<GRAPH_API_VERSION>/...` sẽ đọc từ biến môi trường `GRAPH_API_VERSION`.  
 * **Điểm chưa xác minh tự động:** Phiên bản mặc định đang gán cho App cụ thể của bạn và phiên bản tối thiểu được phép gọi **cần kiểm tra trong App Dashboard** (mục *Settings \> Advanced \> Upgrade API Version*) để điền chính xác vào `.env`.
 
 ## **1.2. Chính sách Quyền (Permissions), Page Tasks & Chế độ Development**
@@ -22,7 +22,7 @@ Theo tài liệu chính thức [Facebook Pages API](https://developers.facebook.
 | Đồng bộ danh sách Page (`/me/accounts`) | `pages_show_list` ([Facebook Pages API](https://developers.facebook.com/documentation/pages-api)) | Hiển thị danh sách Page mà tài khoản quản lý. |
 | Quản lý tài sản trong Business Manager (nếu có) | `business_management` ([Permissions Reference](https://developers.facebook.com/documentation/development/permissions)) | Cần thiết nếu Page thuộc Business Portfolio / Business Manager hoặc dùng [Facebook Login for Business](https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business). |
 | Đăng bài Text, Link, Ảnh (1 ảnh & nhiều ảnh) | `pages_manage_posts`, `pages_read_engagement` ([Pages API Posts](https://developers.facebook.com/documentation/pages-api/posts)) | Tài khoản kết nối OAuth phải có quyền đăng nội dung (`CREATE_CONTENT` / `MANAGE`) trên Page. |
-| Đăng Video lên Page | `publish_video`, `pages_manage_posts`, `pages_read_engagement` ([Manage a Page](https://developers.facebook.com/documentation/pages-api/manage-pages)) | Sử dụng host `graph-video.facebook.com` cho upload video. |
+| Đăng Video lên Page | `publish_video`, `pages_manage_posts`, `pages_read_engagement` ([Manage a Page](https://developers.facebook.com/documentation/pages-api/manage-pages)) | Sử dụng host `graph.facebook.com` cho upload video. |
 | Đọc Reactions, Comments, Shares & Thống kê Insights | `pages_read_engagement`, `pages_read_user_content`, `read_insights` ([Get Page Insights](https://developers.facebook.com/documentation/pages-api/platforminsights/page)) | Yêu cầu tài khoản kết nối phải có quyền thực hiện task `ANALYZE` trên Page ([Page Insights Reference](https://developers.facebook.com/docs/graph-api/reference/page/insights/)). |
 | Nhận Webhook (Feed / Comment) | `pages_manage_metadata`, `pages_read_engagement`, `pages_read_user_content` ([Create an App with Meta](https://developers.facebook.com/documentation/development/create-an-app)) | Cần đăng ký Page với App qua `POST /{page-id}/subscribed_apps`. |
 
@@ -103,7 +103,7 @@ Hệ thống thiết kế theo mô hình **Modular Monolith \+ Background Worker
 +-----------------------------------------------------------------------------------+
 |                        META / FACEBOOK GRAPH API SERVER                           |
 | - https://graph.facebook.com/<GRAPH_API_VERSION>/...                              |
-| - https://graph-video.facebook.com/<GRAPH_API_VERSION>/...                        |
+| - https://graph.facebook.com/<GRAPH_API_VERSION>/...                        |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -158,7 +158,7 @@ Tuân thủ [Login Security](https://developers.facebook.com/documentation/faceb
   1. Text / Link: `POST /{page-id}/feed` ([Pages API Posts](https://developers.facebook.com/documentation/pages-api/posts)).  
   2. 1 Ảnh: `POST /{page-id}/photos` (multipart file stream từ file local hoặc `url`).  
   3. Nhiều Ảnh: Upload từng ảnh với `published=false` lấy `media_fbid`, sau đó `POST /{page-id}/feed` kèm `attached_media`.  
-  4. Video: `POST https://graph-video.facebook.com/<GRAPH_API_VERSION>/{page-id}/videos` ([Manage a Page](https://developers.facebook.com/documentation/pages-api/manage-pages)).
+  4. Video: `POST https://graph.facebook.com/<GRAPH_API_VERSION>/{page-id}/videos` ([Manage a Page](https://developers.facebook.com/documentation/pages-api/manage-pages)).
 
 ## **4.3. Luồng 3: Lên lịch (Internal Queue, Native `scheduled_publish_time` & Hủy/Sửa bài hẹn)**
 

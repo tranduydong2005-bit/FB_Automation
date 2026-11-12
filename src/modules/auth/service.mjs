@@ -606,3 +606,117 @@ export async function changeOwnPassword({
 
   return responseData;
 }
+
+/**
+ * M8.9: GET /api/v1/auth/sessions (DTO whitelist, tuyệt đối không trả `token_hash`)
+ */
+export async function listOwnActiveSessions({ dbPool, config, req }) {
+  const res = await dbPool.query(
+    `SELECT id, created_at, last_activity_at, expires_at, ip, user_agent
+     FROM sessions
+     WHERE user_id = $1
+       AND revoked_at IS NULL
+       AND expires_at > NOW()
+       AND last_activity_at > NOW() - ($2 * INTERVAL '1 second')
+     ORDER BY last_activity_at DESC, created_at DESC`,
+    [req.user.id, config.SESSION_IDLE_TTL_SEC]
+  );
+
+  return {
+    items: res.rows.map((row) => ({
+      id: row.id,
+      created_at: row.created_at,
+      last_activity_at: row.last_activity_at,
+      expires_at: row.expires_at,
+      ip: row.ip ?? null,
+      user_agent: row.user_agent ?? null,
+      is_current: row.id === req.session.id,
+    })),
+  };
+}
+
+/**
+ * M8.8: POST /api/v1/auth/sessions/revoke-all
+ */
+export async function revokeAllOwnSessions({ dbPool, config, req, res }) {
+  const ip = extractClientIp(req);
+  const userAgent = extractSafeUserAgent(req);
+
+  const revokedCount = await withTransaction(dbPool, async (client) => {
+    const revokeRes = await client.query(
+      `UPDATE sessions
+       SET revoked_at = NOW()
+       WHERE user_id = $1 AND revoked_at IS NULL`,
+      [req.user.id]
+    );
+    const count = revokeRes.rowCount ?? 0;
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      action: 'OWN_SESSIONS_REVOKED_ALL',
+      entityType: 'user',
+      entityId: req.user.id,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        revoked_count: count,
+      },
+    });
+
+    return count;
+  });
+
+  if (req.authTransport === 'cookie') {
+    clearSessionCookie(res, config);
+  }
+
+  return {
+    revoked_all: true,
+    revoked_count: revokedCount,
+  };
+}
+
+/**
+ * M8.10: DELETE /api/v1/auth/sessions/:sessionId
+ */
+export async function revokeSingleOwnSession({ dbPool, config, req, res, sessionId }) {
+  const ip = extractClientIp(req);
+  const userAgent = extractSafeUserAgent(req);
+
+  await withTransaction(dbPool, async (client) => {
+    const updateRes = await client.query(
+      `UPDATE sessions
+       SET revoked_at = NOW()
+       WHERE id = $1
+         AND user_id = $2
+         AND revoked_at IS NULL
+       RETURNING id`,
+      [sessionId, req.user.id]
+    );
+
+    if (updateRes.rowCount === 0) {
+      throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy phiên đăng nhập đang hoạt động của bạn');
+    }
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      action: 'OWN_SESSION_REVOKED',
+      entityType: 'session',
+      entityId: sessionId,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        is_current_session: sessionId === req.session.id,
+      },
+    });
+  });
+
+  if (sessionId === req.session.id && req.authTransport === 'cookie') {
+    clearSessionCookie(res, config);
+  }
+
+  return {
+    revoked: true,
+    session_id: sessionId,
+  };
+}

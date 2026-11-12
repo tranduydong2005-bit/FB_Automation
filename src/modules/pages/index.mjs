@@ -21,10 +21,25 @@ import {
   listPagesForUser,
   reconcilePagePosts,
   resumePageAutoPost,
+  subscribePageWebhookForAdmin,
+  unsubscribePageWebhookForAdmin,
   updatePageConfig,
 } from './service.mjs';
 
 export { serializePage } from './service.mjs';
+
+const hasUniqueElements = (arr) => new Set(arr).size === arr.length;
+
+export const PageWebhookSubscribeBodySchema = z
+  .object({
+    subscribed_fields: z
+      .array(z.string().trim().regex(/^[a-z0-9_]{2,64}$/, 'Tên trường webhook chỉ gồm [a-z0-9_], dài 2-64 ký tự'))
+      .min(1)
+      .max(20)
+      .refine(hasUniqueElements, 'subscribed_fields không được trùng lặp')
+      .default(['feed']),
+  })
+  .strict();
 
 export const ListPagesQuerySchema = z
   .object({
@@ -259,19 +274,64 @@ export function createPagesRouter({
       }
     }
   );
+  // M7.3: POST /api/v1/pages/:pageId/webhook-subscribe
   router.post(
     '/:pageId/webhook-subscribe',
     requireAuth,
     requireCsrfAndOrigin,
     requireAdmin,
-    notImplemented
+    async (req, res, next) => {
+      try {
+        const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+        const body = parseWithSchema(PageWebhookSubscribeBodySchema, req.body || {});
+        const data = await subscribePageWebhookForAdmin({
+          dbPool,
+          config,
+          graphClient: resolvedGraphClient,
+          req,
+          pageId,
+          subscribedFields: body.subscribed_fields,
+        });
+        return res.status(200).json(
+          buildSuccessBody({
+            dryRun: req.effectiveDryRun,
+            requestId: req.requestId,
+            data,
+          })
+        );
+      } catch (err) {
+        return next(err);
+      }
+    }
   );
+
+  // M7.4: DELETE /api/v1/pages/:pageId/webhook-subscribe
   router.delete(
     '/:pageId/webhook-subscribe',
     requireAuth,
     requireCsrfAndOrigin,
     requireAdmin,
-    notImplemented
+    async (req, res, next) => {
+      try {
+        const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+        const data = await unsubscribePageWebhookForAdmin({
+          dbPool,
+          config,
+          graphClient: resolvedGraphClient,
+          req,
+          pageId,
+        });
+        return res.status(200).json(
+          buildSuccessBody({
+            dryRun: req.effectiveDryRun,
+            requestId: req.requestId,
+            data,
+          })
+        );
+      } catch (err) {
+        return next(err);
+      }
+    }
   );
 
   return { router, queueAdapter };

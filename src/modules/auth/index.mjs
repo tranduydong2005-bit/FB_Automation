@@ -19,9 +19,14 @@ import {
   changeOwnPassword,
   createDbSessionResolver,
   getCurrentAuthProfile,
+  listOwnActiveSessions,
   loginWithPassword,
   logoutCurrentSession,
+  revokeAllOwnSessions,
+  revokeSingleOwnSession,
 } from './service.mjs';
+
+const SessionUuidParamSchema = z.string().uuid('sessionId phải là UUID hợp lệ');
 
 export { createDbSessionResolver } from './service.mjs';
 
@@ -173,12 +178,60 @@ export function createAuthRouter({ config, dbPool = null, sessionResolver = null
     }
   });
 
-  const notImplemented = (_req, _res, next) =>
-    next(new AppError(501, 'NOT_IMPLEMENTED', 'Quản lý danh sách phiên sẽ hoàn thiện ở đợt sau'));
+  // M8.9: GET /api/v1/auth/sessions
+  router.get('/sessions', requireAuth, async (req, res, next) => {
+    try {
+      const data = await listOwnActiveSessions({ dbPool, config, req });
+      return res.status(200).json(
+        buildSuccessBody({
+          dryRun: req.effectiveDryRun,
+          requestId: req.requestId,
+          data,
+        })
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
 
-  router.get('/sessions', requireAuth, notImplemented);
-  router.post('/sessions/revoke-all', requireAuth, requireCsrfAndOrigin, notImplemented);
-  router.delete('/sessions/:sessionId', requireAuth, requireCsrfAndOrigin, notImplemented);
+  // M8.8: POST /api/v1/auth/sessions/revoke-all
+  router.post('/sessions/revoke-all', requireAuth, requireCsrfAndOrigin, async (req, res, next) => {
+    try {
+      const data = await revokeAllOwnSessions({ dbPool, config, req, res });
+      return res.status(200).json(
+        buildSuccessBody({
+          dryRun: req.effectiveDryRun,
+          requestId: req.requestId,
+          data,
+        })
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // M8.10: DELETE /api/v1/auth/sessions/:sessionId
+  router.delete('/sessions/:sessionId', requireAuth, requireCsrfAndOrigin, async (req, res, next) => {
+    try {
+      const sessionId = parseWithSchema(SessionUuidParamSchema, req.params.sessionId);
+      const data = await revokeSingleOwnSession({
+        dbPool,
+        config,
+        req,
+        res,
+        sessionId,
+      });
+      return res.status(200).json(
+        buildSuccessBody({
+          dryRun: req.effectiveDryRun,
+          requestId: req.requestId,
+          data,
+        })
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
 
   return { router, config, sessionResolver: resolvedSessionFn };
 }

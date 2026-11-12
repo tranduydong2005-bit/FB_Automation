@@ -6,6 +6,7 @@
  */
 
 import { writeAuditLog, extractClientIp, extractSafeUserAgent } from '../../common/audit.mjs';
+import { decryptToken } from '../../common/crypto.mjs';
 import { AppError } from '../../common/errors.mjs';
 import { withTransaction } from '../../infra/db.mjs';
 import { reconcileTargetsForPage } from '../posts/worker.mjs';
@@ -531,5 +532,198 @@ export async function reconcilePagePosts({
     checked_count: summary?.checked ?? items.length,
     summary,
     results: items,
+  };
+}
+
+/**
+ * M7.3: POST /api/v1/pages/:pageId/webhook-subscribe (chỉ admin)
+ * Gọi `POST /{fb_page_id}/subscribed_apps` với `Authorization: Bearer <PAGE_TOKEN>` + `appsecret_proof`
+ * (danh sách `subscribed_fields` cần đối chiếu tài liệu Meta).
+ */
+export async function subscribePageWebhookForAdmin({
+  dbPool,
+  config,
+  graphClient,
+  req,
+  pageId,
+  subscribedFields = ['feed'],
+}) {
+  const ip = extractClientIp(req);
+  const userAgent = extractSafeUserAgent(req);
+
+  const pageRes = await dbPool.query(
+    `SELECT id, fb_page_id, page_name, status, token_status,
+            encrypted_page_token, encryption_key_id, encryption_iv, encryption_auth_tag
+     FROM fb_pages
+     WHERE id = $1
+     LIMIT 1`,
+    [pageId]
+  );
+  if (pageRes.rowCount === 0) {
+    throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page để đăng ký webhook');
+  }
+
+  const page = pageRes.rows[0];
+  if (page.status === 'revoked' || page.token_status === 'revoked') {
+    throw new AppError(409, 'PAGE_REVOKED', 'Page đã bị thu hồi quyền trên Facebook');
+  }
+  if (
+    page.status === 'reauth_required' ||
+    page.token_status === 'reauth_required' ||
+    !page.encrypted_page_token
+  ) {
+    throw new AppError(409, 'PAGE_REAUTH_REQUIRED', 'Page cần xác thực lại token OAuth');
+  }
+
+  const pageAccessToken = decryptToken(
+    {
+      ciphertext: page.encrypted_page_token,
+      keyId: page.encryption_key_id,
+      iv: page.encryption_iv,
+      authTag: page.encryption_auth_tag,
+    },
+    config.ENCRYPTION_KEYS_JSON
+  );
+
+  let graphResult = { success: true, simulated_dry_run: Boolean(config.DRY_RUN) };
+  if (!config.DRY_RUN) {
+    graphResult = await graphClient.subscribePageWebhook({
+      fbPageId: page.fb_page_id,
+      pageAccessToken,
+      subscribedFields,
+    });
+  }
+
+  const updatedPage = await withTransaction(dbPool, async (client) => {
+    const updateRes = await client.query(
+      `UPDATE fb_pages
+       SET webhook_subscribed = TRUE,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING
+         id, connected_account_id, fb_page_id, page_name, category, category_list, tasks,
+         status, token_status, reauth_reason, is_auto_post_enabled, pause_reason, paused_at,
+         max_posts_per_day, min_interval_seconds, allowed_time_windows, template_variables,
+         configured_insight_metrics, buc_cooldown_until, last_buc_usage_json, webhook_subscribed,
+         last_synced_at, last_token_checked_at, created_at, updated_at`,
+      [pageId]
+    );
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      pageId,
+      action: 'PAGE_WEBHOOK_SUBSCRIBED',
+      entityType: 'fb_page',
+      entityId: pageId,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        fb_page_id: page.fb_page_id,
+        subscribed_fields: subscribedFields,
+        dry_run: Boolean(config.DRY_RUN),
+      },
+    });
+
+    return updateRes.rows[0];
+  });
+
+  return {
+    page: serializePage(updatedPage),
+    subscribed_fields: subscribedFields,
+    graph_response: graphResult,
+  };
+}
+
+/**
+ * M7.4: DELETE /api/v1/pages/:pageId/webhook-subscribe (chỉ admin)
+ * Gọi `DELETE /{fb_page_id}/subscribed_apps` với `Authorization: Bearer <PAGE_TOKEN>` + `appsecret_proof`.
+ */
+export async function unsubscribePageWebhookForAdmin({
+  dbPool,
+  config,
+  graphClient,
+  req,
+  pageId,
+}) {
+  const ip = extractClientIp(req);
+  const userAgent = extractSafeUserAgent(req);
+
+  const pageRes = await dbPool.query(
+    `SELECT id, fb_page_id, page_name, status, token_status,
+            encrypted_page_token, encryption_key_id, encryption_iv, encryption_auth_tag
+     FROM fb_pages
+     WHERE id = $1
+     LIMIT 1`,
+    [pageId]
+  );
+  if (pageRes.rowCount === 0) {
+    throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page để hủy đăng ký webhook');
+  }
+
+  const page = pageRes.rows[0];
+  if (page.status === 'revoked' || page.token_status === 'revoked') {
+    throw new AppError(409, 'PAGE_REVOKED', 'Page đã bị thu hồi quyền trên Facebook');
+  }
+  if (
+    page.status === 'reauth_required' ||
+    page.token_status === 'reauth_required' ||
+    !page.encrypted_page_token
+  ) {
+    throw new AppError(409, 'PAGE_REAUTH_REQUIRED', 'Page cần xác thực lại token OAuth');
+  }
+
+  const pageAccessToken = decryptToken(
+    {
+      ciphertext: page.encrypted_page_token,
+      keyId: page.encryption_key_id,
+      iv: page.encryption_iv,
+      authTag: page.encryption_auth_tag,
+    },
+    config.ENCRYPTION_KEYS_JSON
+  );
+
+  let graphResult = { success: true, simulated_dry_run: Boolean(config.DRY_RUN) };
+  if (!config.DRY_RUN) {
+    graphResult = await graphClient.unsubscribePageWebhook({
+      fbPageId: page.fb_page_id,
+      pageAccessToken,
+    });
+  }
+
+  const updatedPage = await withTransaction(dbPool, async (client) => {
+    const updateRes = await client.query(
+      `UPDATE fb_pages
+       SET webhook_subscribed = FALSE,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING
+         id, connected_account_id, fb_page_id, page_name, category, category_list, tasks,
+         status, token_status, reauth_reason, is_auto_post_enabled, pause_reason, paused_at,
+         max_posts_per_day, min_interval_seconds, allowed_time_windows, template_variables,
+         configured_insight_metrics, buc_cooldown_until, last_buc_usage_json, webhook_subscribed,
+         last_synced_at, last_token_checked_at, created_at, updated_at`,
+      [pageId]
+    );
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      pageId,
+      action: 'PAGE_WEBHOOK_UNSUBSCRIBED',
+      entityType: 'fb_page',
+      entityId: pageId,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        fb_page_id: page.fb_page_id,
+        dry_run: Boolean(config.DRY_RUN),
+      },
+    });
+
+    return updateRes.rows[0];
+  });
+
+  return {
+    page: serializePage(updatedPage),
+    graph_response: graphResult,
   };
 }

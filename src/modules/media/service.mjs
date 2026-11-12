@@ -22,9 +22,26 @@ function encodeCursor({ created_at, id }) {
   return Buffer.from(JSON.stringify({ created_at: iso, id }), 'utf8').toString('base64url');
 }
 
+const UUID_CURSOR_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function decodeCursor(token) {
-  const decoded = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
-  return { createdAt: decoded.created_at, id: decoded.id };
+  try {
+    const decoded = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+    if (
+      !decoded ||
+      typeof decoded !== 'object' ||
+      typeof decoded.created_at !== 'string' ||
+      Number.isNaN(Date.parse(decoded.created_at)) ||
+      typeof decoded.id !== 'string' ||
+      !UUID_CURSOR_RE.test(decoded.id)
+    ) {
+      throw new Error('invalid_cursor_shape');
+    }
+    return { createdAt: new Date(decoded.created_at).toISOString(), id: decoded.id };
+  } catch {
+    throw new AppError(400, 'INVALID_CURSOR', 'Cursor phân trang không hợp lệ');
+  }
 }
 
 export function serializeMediaAsset(row) {

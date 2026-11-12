@@ -72,23 +72,8 @@ const ListMediaQuerySchema = z
     cursor: z
       .string()
       .trim()
-      .min(16)
+      .min(1)
       .max(512)
-      .refine((token) => {
-        try {
-          const decoded = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
-          return (
-            typeof decoded === 'object' &&
-            decoded !== null &&
-            typeof decoded.created_at === 'string' &&
-            !Number.isNaN(Date.parse(decoded.created_at)) &&
-            typeof decoded.id === 'string' &&
-            z.string().uuid().safeParse(decoded.id).success
-          );
-        } catch {
-          return false;
-        }
-      }, 'Cursor phân trang không hợp lệ')
       .optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
   })

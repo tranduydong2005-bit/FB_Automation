@@ -171,6 +171,8 @@ export function createApp({
     dbPool,
     queueAdapter,
     sessionResolver: resolvedSessionResolver,
+    graphClient,
+    fetchImpl,
   });
   const usersModule = createUsersRouter({
     config,

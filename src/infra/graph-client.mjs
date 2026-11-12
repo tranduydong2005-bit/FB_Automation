@@ -750,6 +750,141 @@ export function createGraphClient({
     return Array.isArray(payload.data) ? payload.data : [];
   }
 
+  /**
+   * Truy vấn tương tác cơ bản trực tiếp trên Post node (tách riêng khỏi `/insights`):
+   * `GET /{fb_post_id}?fields=reactions.summary(total_count),comments.summary(total_count),shares`
+   * (cần đối chiếu tài liệu Meta khi sử dụng trên Graph API mới).
+   */
+  async function getPostEngagementSummary({ fbPostId, pageAccessToken, signal = undefined }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPostId))}`);
+    url.searchParams.set(
+      'fields',
+      'reactions.summary(total_count),comments.summary(total_count),shares'
+    );
+    url.searchParams.set('appsecret_proof', proof);
+
+    const payload = await requestJson({
+      method: 'GET',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'GET /{fb-post-id}?fields=reactions,comments,shares',
+      signal,
+    });
+
+    return {
+      reactionsCount: Number(payload?.reactions?.summary?.total_count ?? 0) || 0,
+      commentsCount: Number(payload?.comments?.summary?.total_count ?? 0) || 0,
+      sharesCount: Number(payload?.shares?.count ?? 0) || 0,
+      raw: payload,
+    };
+  }
+
+  /**
+   * Truy vấn metric từ edge `GET /{fb_post_id}/insights?metric=...`.
+   * Danh sách metric khả dụng sau 15/06/2026 cần đối chiếu tài liệu Meta chính thức.
+   */
+  async function getPostInsightsMetrics({
+    fbPostId,
+    pageAccessToken,
+    metrics = [],
+    signal = undefined,
+  }) {
+    const normalized = Array.isArray(metrics)
+      ? metrics.map((m) => String(m || '').trim()).filter(Boolean)
+      : [];
+    if (normalized.length === 0) {
+      return { data: [], byName: {} };
+    }
+
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPostId))}/insights`);
+    url.searchParams.set('metric', normalized.join(','));
+    url.searchParams.set('appsecret_proof', proof);
+
+    const payload = await requestJson({
+      method: 'GET',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'GET /{fb-post-id}/insights',
+      signal,
+    });
+
+    const items = Array.isArray(payload?.data) ? payload.data : [];
+    const byName = {};
+    for (const item of items) {
+      if (item && typeof item.name === 'string') {
+        const latestVal = Array.isArray(item.values) && item.values.length > 0
+          ? item.values[item.values.length - 1]?.value
+          : item.value ?? null;
+        byName[item.name] = {
+          value: latestVal,
+          period: item.period ?? null,
+          title: item.title ?? null,
+          raw: item,
+        };
+      }
+    }
+
+    return { data: items, byName };
+  }
+
+  /**
+   * Đăng ký nhận webhook Page qua `POST /{fb_page_id}/subscribed_apps`.
+   * Danh sách `subscribed_fields` hợp lệ cần đối chiếu tài liệu Meta.
+   */
+  async function subscribePageWebhook({
+    fbPageId,
+    pageAccessToken,
+    subscribedFields = ['feed'],
+    signal = undefined,
+  }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const endpoint = `${versionPrefix}/${encodeURIComponent(String(fbPageId))}/subscribed_apps`;
+    const form = new URLSearchParams({
+      appsecret_proof: proof,
+      subscribed_fields: (Array.isArray(subscribedFields) && subscribedFields.length > 0
+        ? subscribedFields
+        : ['feed']
+      ).join(','),
+    });
+
+    return requestJson({
+      method: 'POST',
+      url: endpoint,
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+      logLabel: 'POST /{page-id}/subscribed_apps',
+      signal,
+    });
+  }
+
+  /**
+   * Hủy đăng ký nhận webhook Page qua `DELETE /{fb_page_id}/subscribed_apps`.
+   */
+  async function unsubscribePageWebhook({ fbPageId, pageAccessToken, signal = undefined }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPageId))}/subscribed_apps`);
+    url.searchParams.set('appsecret_proof', proof);
+
+    return requestJson({
+      method: 'DELETE',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'DELETE /{page-id}/subscribed_apps',
+      signal,
+    });
+  }
+
   return {
     computeAppSecretProof: (token) => computeAppSecretProof(token, config.FB_APP_SECRET),
     exchangeCodeForShortLivedToken,
@@ -764,5 +899,9 @@ export function createGraphClient({
     deleteNode,
     listPublishedPosts,
     listScheduledPosts,
+    getPostEngagementSummary,
+    getPostInsightsMetrics,
+    subscribePageWebhook,
+    unsubscribePageWebhook,
   };
 }

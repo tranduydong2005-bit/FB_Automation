@@ -11,7 +11,10 @@ import { loadEnvConfig } from './config/env.mjs';
 import { createDbPool } from './infra/db.mjs';
 import { createGraphClient } from './infra/graph-client.mjs';
 import { createWorkerQueueAdapter } from './infra/queue.mjs';
+import { registerCleanupWorker } from './modules/cleanup/worker.mjs';
+import { registerInsightsWorkers } from './modules/insights/service.mjs';
 import { registerPostWorkers } from './modules/posts/worker.mjs';
+import { registerWebhookWorkers } from './modules/webhooks/service.mjs';
 
 export async function startWorkerProcess(rawEnv = process.env, { fetchImpl = undefined } = {}) {
   const config = loadEnvConfig(rawEnv);
@@ -34,6 +37,20 @@ export async function startWorkerProcess(rawEnv = process.env, { fetchImpl = und
       dbPool,
       config,
       graphClient,
+    });
+    await registerInsightsWorkers({
+      boss: workerQueue.boss,
+      dbPool,
+      config,
+      graphClient,
+    });
+    await registerWebhookWorkers({
+      boss: workerQueue.boss,
+      dbPool,
+    });
+    await registerCleanupWorker({
+      boss: workerQueue.boss,
+      dbPool,
     });
   } catch (err) {
     logger.error('Worker startup failed', { error: err?.message });

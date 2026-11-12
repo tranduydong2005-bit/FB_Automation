@@ -63,10 +63,12 @@ test('Bảo vệ an toàn: Từ chối chạy down/test nếu tên DB không k�
   assert.match(sanitized, /password=\[REDACTED\]/);
 });
 
-test('Migration runner: chạy up -> down (004, 003, 002, 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+test('Migration runner: chạy up -> down (005, 004, 003, 002, 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
   await runMigrations('up', { database: DB_NAME });
 
-  // Rollback lần lượt 004 -> 003 -> 002 -> 001
+  // Rollback lần lượt 005 -> 004 -> 003 -> 002 -> 001
+  const down005 = await runMigrations('down', { database: DB_NAME });
+  assert.equal(down005[0].version, '005');
   const down004 = await runMigrations('down', { database: DB_NAME });
   assert.equal(down004[0].version, '004');
   const down003 = await runMigrations('down', { database: DB_NAME });
@@ -77,16 +79,16 @@ test('Migration runner: chạy up -> down (004, 003, 002, 001) -> up trên fb_au
   assert.equal(down001[0].version, '001');
 
   const afterAllDown = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterAllDown.length, 4);
+  assert.equal(afterAllDown.length, 5);
   for (const m of afterAllDown) {
     assert.equal(m.status, 'pending');
   }
 
-  // Chạy lại up cho cả 001, 002, 003 và 004
+  // Chạy lại up cho cả 001, 002, 003, 004 và 005
   await runMigrations('up', { database: DB_NAME });
   const afterUp = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterUp.length, 4);
-  for (const [idx, expectedVer] of ['001', '002', '003', '004'].entries()) {
+  assert.equal(afterUp.length, 5);
+  for (const [idx, expectedVer] of ['001', '002', '003', '004', '005'].entries()) {
     assert.equal(afterUp[idx].version, expectedVer);
     assert.equal(afterUp[idx].status, 'applied');
     assert.equal(afterUp[idx].checksum_match, true);
@@ -642,4 +644,96 @@ COMMIT;
 `),
     /duplicate key value violates unique constraint "uq_post_targets_post_page_dry_run"/
   );
+
+  // 5. Kiểm tra đường xử lý lỗi 23505 đầy đủ (Migration 005):
+  // Khi dòng dry-run (402) cố đổi sang is_dry_run = FALSE và gặp lỗi 23505,
+  // sau khi khôi phục khỏi câu lệnh lỗi (qua EXCEPTION block / SAVEPOINT hoặc ngoài transaction lỗi),
+  // câu UPDATE riêng hủy đúng dòng dry-run (402) với last_error_code = NULL (INTEGER),
+  // last_error_category = 'DUPLICATE_REAL_TARGET', giữ nguyên dòng đăng thật (401).
+  const recoveryOut = execFileSync(
+    'psql',
+    ['-d', DB_NAME, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1'],
+    {
+      encoding: 'utf8',
+      input: `
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
+
+INSERT INTO fb_connected_accounts (
+  id, fb_user_id, connected_by_user_id, encrypted_user_token, encryption_key_id, encryption_iv, encryption_auth_tag
+) VALUES (
+  '00000000-0000-0000-0000-000000000010', 'fb_u_1', '00000000-0000-0000-0000-000000000001', 'enc', 'k1', 'iv', 'tag'
+);
+
+INSERT INTO fb_pages (
+  id, connected_account_id, fb_page_id, page_name, encrypted_page_token, encryption_key_id, encryption_iv, encryption_auth_tag
+) VALUES (
+  '00000000-0000-0000-0000-000000000020', '00000000-0000-0000-0000-000000000010', 'page_100', 'Test Page', 'enc', 'k1', 'iv', 'tag'
+);
+
+INSERT INTO posts (id, author_id, post_type, base_message, status)
+VALUES ('00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000001', 'text', 'Hello', 'scheduled');
+
+INSERT INTO post_targets (
+  id, post_id, page_id, rendered_message, content_hash, status, idempotency_key, is_dry_run, fb_post_id
+) VALUES
+  ('00000000-0000-0000-0000-000000000401', '00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_A}', 'published', 'idem_real_existing', FALSE, 'page_100_real_1'),
+  ('00000000-0000-0000-0000-000000000402', '00000000-0000-0000-0000-000000000100', '00000000-0000-0000-0000-000000000020', 'Hello', '${HASH_B}', 'scheduled', 'idem_scheduled_dry', TRUE, NULL);
+
+-- Mô phỏng subtransaction / SAVEPOINT của Worker khi bắt lỗi 23505 (unique_violation)
+DO $$
+BEGIN
+  BEGIN
+    UPDATE post_targets
+    SET status = 'publishing', is_dry_run = FALSE
+    WHERE id = '00000000-0000-0000-0000-000000000402';
+  EXCEPTION WHEN unique_violation THEN
+    -- Chạy câu UPDATE riêng sau khi rollback subtransaction để hủy đúng dòng dry-run (402)
+    UPDATE post_targets
+    SET status = 'cancelled',
+        last_error_code = NULL,
+        last_error_subcode = NULL,
+        last_error_category = 'DUPLICATE_REAL_TARGET',
+        last_error_message = 'Dòng dry-run cố chuyển sang is_dry_run=FALSE nhưng bản ghi đăng thật đã tồn tại (23505)',
+        updated_at = NOW()
+    WHERE id = '00000000-0000-0000-0000-000000000402'
+      AND is_dry_run = TRUE;
+  END;
+END $$;
+
+SELECT json_build_object(
+  'real_row', (
+    SELECT json_build_object('status', status, 'is_dry_run', is_dry_run, 'fb_post_id', fb_post_id)
+    FROM post_targets WHERE id = '00000000-0000-0000-0000-000000000401'
+  ),
+  'cancelled_dry_row', (
+    SELECT json_build_object(
+      'status', status,
+      'is_dry_run', is_dry_run,
+      'last_error_code', last_error_code,
+      'last_error_category', last_error_category
+    )
+    FROM post_targets WHERE id = '00000000-0000-0000-0000-000000000402'
+  )
+);
+
+ROLLBACK;
+`,
+    }
+  ).trim();
+
+  const recoveryJsonLine = recoveryOut.split('\n').find((line) => line.startsWith('{'));
+  const recoveryParsed = JSON.parse(recoveryJsonLine);
+  assert.deepEqual(recoveryParsed.real_row, {
+    status: 'published',
+    is_dry_run: false,
+    fb_post_id: 'page_100_real_1',
+  });
+  assert.deepEqual(recoveryParsed.cancelled_dry_row, {
+    status: 'cancelled',
+    is_dry_run: true,
+    last_error_code: null,
+    last_error_category: 'DUPLICATE_REAL_TARGET',
+  });
 });

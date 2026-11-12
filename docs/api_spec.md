@@ -1,6 +1,6 @@
 # [Bước c] Đặc tả REST API, Cơ chế Xác thực, Phân quyền & Schema Validate
 
-Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thống (Base Path: `/api/v1`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và schema cơ sở dữ liệu qua 4 bản migration ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql), [002_sessions_and_idempotency.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.sql), [003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql), [004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)).
+Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thống (Base Path: `/api/v1`), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và schema cơ sở dữ liệu qua 5 bản migration ([001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql), [002_sessions_and_idempotency.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.sql), [003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql), [004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql), [005_error_category_duplicate_target.sql](file:///Users/wter/Downloads/FB_Automation/migrations/005_error_category_duplicate_target.sql)).
 
 > **Lưu ý về phiên bản, quyền và chính sách của Meta:** Mọi chi tiết phụ thuộc vào cấu hình thực tế trên Meta App (như danh sách `subscribed_fields` của Webhook Page, yêu cầu `tasks` cụ thể cho từng loại bài đăng, danh sách metric `/insights` còn hiệu lực sau đợt ngừng hỗ trợ của Meta, hay cấu hình URL Deauthorize / Data Deletion Callback) đều được đánh dấu **"cần đối chiếu tài liệu Meta"** và không tự suy đoán cứng.
 
@@ -52,10 +52,11 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
      UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL;
      ```
 6. **Ghi chú Chuẩn hóa Email Chữ thường (`CHECK (email = lower(email))`) cho DB cũ:**
-   - Ràng buộc `chk_users_email_lowercase CHECK (email = lower(email))` đảm bảo mọi email trong bảng `users` luôn ở dạng chữ thường.
-   - Khi triển khai migration trên một cơ sở dữ liệu đã có dữ liệu lịch sử từ trước, cần thực hiện chuẩn hóa trước khi áp dụng hoặc xác thực constraint:
-     1. Kiểm tra xung đột trùng lặp sau khi hạ chữ thường: `SELECT lower(btrim(email)), COUNT(*) FROM users GROUP BY 1 HAVING COUNT(*) > 1;` và xử lý gộp/đổi tên nếu có.
-     2. Chạy câu lệnh chuẩn hóa `UPDATE users SET email = lower(btrim(email)) WHERE email <> lower(btrim(email));` (đã được đưa vào đầu [004_retention_indexes_and_bucket_len.sql](file:///Users/wter/Downloads/FB_Automation/migrations/004_retention_indexes_and_bucket_len.sql)), hoặc dùng `ADD CONSTRAINT ... NOT VALID` rồi `VALIDATE CONSTRAINT` sau khi cập nhật xong.
+   - Ràng buộc `chk_users_email_lowercase CHECK (email = lower(email))` nằm ở **Migration 003** ([003_security_quotas_and_cleanup.sql](file:///Users/wter/Downloads/FB_Automation/migrations/003_security_quotas_and_cleanup.sql)).
+   - Do các bản migration thực thi tuần tự (`001 -> 002 -> 003 -> 004 -> 005`), trên một DB cũ đã có sẵn dữ liệu `users` chứa chữ hoa trước khi nâng cấp lên `003`, câu lệnh `ADD CONSTRAINT chk_users_email_lowercase` tại `003` sẽ báo lỗi ngay lập tức — **câu lệnh `UPDATE` đặt ở Migration 004 không bao giờ chạy tới và không thể cứu được DB cũ**.
+   - Vì vậy, nếu triển khai trên một cơ sở dữ liệu cũ có dữ liệu trước `003`, quản trị viên **bắt buộc phải chạy chuẩn hóa dữ liệu TRƯỚC KHI chạy Migration 003**:
+     1. Kiểm tra và xử lý các bản ghi trùng lặp sau khi hạ chữ thường: `SELECT lower(btrim(email)), COUNT(*) FROM users GROUP BY 1 HAVING COUNT(*) > 1;`.
+     2. Chạy câu lệnh chuẩn hóa: `UPDATE users SET email = lower(btrim(email)) WHERE email <> lower(btrim(email));` trước khi áp dụng `003` (hoặc trên hệ thống lớn dùng `ADD CONSTRAINT ... NOT VALID` rồi `VALIDATE CONSTRAINT` ngay tại bước thêm constraint).
 
 ### 1.2. Lockout: Cửa sổ 15 phút, Tăng Nguyên tử, Bảng `auth_login_throttles` (`VARCHAR(160)`) & Chống Dò Email
 1. **Giới hạn `(IP, email)` độc lập bảng `users` (qua bảng `auth_login_throttles` — nâng `bucket_key` lên `VARCHAR(160)` ở Migration 004):**
@@ -171,7 +172,24 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 3. **Không va chạm `UNIQUE (post_id, page_id, is_dry_run)`, Tạo Target Mới & Xử lý Lỗi `23505`:**
    - Bảng `post_targets` sử dụng ràng buộc **`UNIQUE (post_id, page_id, is_dry_run)`** (`uq_post_targets_post_page_dry_run` tại Migration 003).
    - **Quy tắc 1 — Tạo target mới thay vì sửa cờ của dòng đã chạy xong:** Khi một bài đăng đã từng chạy thử (`is_dry_run = TRUE`, `status = 'published'`), nếu sau đó người dùng gọi đăng thật (`publish-now` / `schedule` khi `SERVER_DRY_RUN = false`), tầng Service **tạo một dòng `post_targets` mới với `is_dry_run = FALSE`** (giữ nguyên dòng `is_dry_run = TRUE` làm lịch sử đối chiếu, tuyệt đối không đổi cờ `is_dry_run` trên dòng đã chạy xong).
-   - **Quy tắc 2 — Bắt lỗi PostgreSQL `23505` (`unique_violation`) tại Worker và không retry mù:** Trong trường hợp đặc biệt khi một dòng `scheduled` đang có `is_dry_run = TRUE` (do tạo lúc server đang bật dry-run) được Worker chuyển trạng thái nguyên tử `UPDATE post_targets SET status = 'publishing', is_dry_run = FALSE ...` và đụng phải một dòng `(post_id, page_id, is_dry_run = FALSE)` đã tồn tại sẵn trên DB, PostgreSQL sẽ ném lỗi SQLSTATE **`23505` (`unique_violation` trên `uq_post_targets_post_page_dry_run`)**. Worker **bắt buộc bắt riêng `err.code === '23505'`**, cập nhật dòng bị trùng thành `status = 'cancelled', last_error_code = 'DUPLICATE_REAL_TARGET_23505', last_error_message = 'Target đăng thật cho (post_id, page_id) đã tồn tại'` rồi **kết thúc job ngay lập tức (tuyệt đối không retry mù)**.
+   - **Quy tắc 2 — Bắt lỗi PostgreSQL `23505` (`unique_violation`) tại Worker, Hủy dòng Dry-Run đang cố đổi cờ ngoài Transaction lỗi (hoặc qua `SAVEPOINT`) và không retry mù:**
+     - Trong trường hợp đặc biệt khi một dòng `scheduled` đang mang `is_dry_run = TRUE` (do được tạo lúc server bật dry-run) được Worker chuyển trạng thái nguyên tử `UPDATE post_targets SET status = 'publishing', is_dry_run = FALSE WHERE id = $target_id ...` nhưng trên DB đã tồn tại sẵn một dòng đăng thật `(post_id, page_id, is_dry_run = FALSE)`, PostgreSQL sẽ ném lỗi SQLSTATE **`23505` (`unique_violation` trên `uq_post_targets_post_page_dry_run`)**.
+     - **Dòng bị hủy là dòng dry-run (`id = $target_id`, `is_dry_run = TRUE`) đang cố đổi cờ sang `FALSE`** (dòng đăng thật `is_dry_run = FALSE` đã tồn tại từ trước được giữ nguyên, không bị chạm tới).
+     - Vì lỗi `23505` làm hỏng (abort) transaction hiện tại của PostgreSQL (`SQLSTATE 25P02`), Worker **phải thực hiện `ROLLBACK` transaction đã lỗi (hoặc dùng `SAVEPOINT sp_lock_target` trước câu `UPDATE` rồi `ROLLBACK TO SAVEPOINT sp_lock_target`)**, sau đó chạy **câu lệnh `UPDATE` riêng biệt** để hủy dòng dry-run đó:
+       ```sql
+       -- Lưu ý: last_error_code có kiểu INTEGER (dùng cho mã lỗi số của Meta Graph API) nên đặt là NULL;
+       -- phân loại lỗi nội bộ ghi vào last_error_category = 'DUPLICATE_REAL_TARGET' (Migration 005) và last_error_message.
+       UPDATE post_targets
+       SET status = 'cancelled',
+           last_error_code = NULL,
+           last_error_subcode = NULL,
+           last_error_category = 'DUPLICATE_REAL_TARGET',
+           last_error_message = 'Dòng dry-run cố chuyển sang is_dry_run=FALSE nhưng bản ghi đăng thật (post_id, page_id, FALSE) đã tồn tại (SQLSTATE 23505)',
+           updated_at = NOW()
+       WHERE id = $1
+         AND is_dry_run = TRUE;
+       ```
+     - Sau khi cập nhật `status = 'cancelled'`, Worker ghi log cảnh báo và **kết thúc job ngay lập tức (tuyệt đối không retry mù)**.
 
 ### 2.3. Quản lý Quota (`FOR UPDATE`), `allowed_time_windows`, `fb_native`, Bulk & Dedup Lock
 1. **Khóa `FOR UPDATE` dòng Page & Tính cả `publishing` / `scheduled_on_fb` vào Quota:**
@@ -248,9 +266,17 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 ### 2.6. Chính sách Lưu giữ Dữ liệu (Data Retention) & Chỉ mục Dọn dẹp (Migration 004)
 Job định kỳ `cleanup-expired` (chạy mỗi giờ, xóa theo lô `LIMIT 1000` để không khóa bảng) thực thi chính sách lưu giữ sau:
 1. **Bảng `webhook_events` (bao gồm cả trạng thái `failed`):**
-   - Sự kiện đã xử lý xong (`status IN ('processed', 'ignored')`): giữ **30 ngày** (`expires_at = received_at + INTERVAL '30 days'`).
-   - Sự kiện lỗi vĩnh viễn sau khi hết số lần retry (`status = 'failed'`): giữ **90 ngày** để phục vụ điều tra sự cố (`UPDATE webhook_events SET status = 'failed', expires_at = NOW() + INTERVAL '90 days'`).
-   - Câu lệnh dọn dẹp:
+   - Khi tiếp nhận sự kiện tại `POST /api/v1/webhooks/facebook`, bản ghi được tạo với `status = 'received'` và `expires_at = NOW() + INTERVAL '30 days'`.
+   - Khi Worker `webhook-event-process` xử lý xong ở trạng thái `processed` hoặc `ignored`: giữ nguyên hạn **30 ngày** (`expires_at = received_at + INTERVAL '30 days'`).
+   - **Khi Worker chuyển sự kiện sang trạng thái `failed` (sau khi đã hết số lần retry):** Worker **bắt buộc đồng thời đặt `webhook_events.expires_at = NOW() + INTERVAL '90 days'`** trong câu lệnh `UPDATE`:
+     ```sql
+     UPDATE webhook_events
+     SET status = 'failed',
+         expires_at = NOW() + INTERVAL '90 days',
+         last_error = $2
+     WHERE id = $1;
+     ```
+   - **Job `cleanup-expired` xóa thống nhất theo `expires_at <= NOW()`:**
      ```sql
      DELETE FROM webhook_events
      WHERE id IN (

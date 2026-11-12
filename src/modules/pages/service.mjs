@@ -8,6 +8,7 @@
 import { writeAuditLog, extractClientIp, extractSafeUserAgent } from '../../common/audit.mjs';
 import { AppError } from '../../common/errors.mjs';
 import { withTransaction } from '../../infra/db.mjs';
+import { reconcileTargetsForPage } from '../posts/worker.mjs';
 
 /**
  * DTO Whitelist cho `fb_pages`.
@@ -375,5 +376,160 @@ export async function updatePageConfig({ dbPool, req, pageId, patch }) {
 
   return {
     page: serializePage(updatedPage),
+  };
+}
+
+/**
+ * M2.10: POST /api/v1/pages/:pageId/resume (chỉ admin)
+ * - Mở khóa lại `is_auto_post_enabled = TRUE` khi Page có `status IN ('active', 'paused')`
+ *   và `token_status IN ('valid', 'expiring_soon')` (từ chối nếu `revoked` hoặc `reauth_required`).
+ */
+export async function resumePageAutoPost({ dbPool, req, pageId, note }) {
+  const ip = extractClientIp(req);
+  const userAgent = extractSafeUserAgent(req);
+
+  const updatedPage = await withTransaction(dbPool, async (client) => {
+    const pageRes = await client.query(
+      `SELECT id, status, token_status, is_auto_post_enabled, pause_reason, paused_at,
+              encrypted_page_token
+       FROM fb_pages
+       WHERE id = $1
+       FOR UPDATE`,
+      [pageId]
+    );
+
+    if (pageRes.rowCount === 0) {
+      throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page để mở khóa');
+    }
+
+    const page = pageRes.rows[0];
+    if (page.status === 'revoked' || page.token_status === 'revoked') {
+      throw new AppError(
+        409,
+        'PAGE_REVOKED',
+        'Page đã bị thu hồi quyền trên Facebook; hãy cấp quyền lại qua OAuth trước khi resume'
+      );
+    }
+
+    if (
+      page.status === 'reauth_required' ||
+      page.token_status === 'reauth_required' ||
+      !page.encrypted_page_token
+    ) {
+      throw new AppError(
+        409,
+        'PAGE_REAUTH_REQUIRED',
+        'Page đang yêu cầu xác thực lại token OAuth trước khi bật lại auto-post'
+      );
+    }
+
+    if (page.status !== 'active' && page.status !== 'paused') {
+      throw new AppError(
+        409,
+        'PAGE_STATUS_INVALID',
+        `Không thể resume Page ở trạng thái ${page.status}`
+      );
+    }
+
+    if (page.token_status !== 'valid' && page.token_status !== 'expiring_soon') {
+      throw new AppError(
+        409,
+        'PAGE_TOKEN_NOT_VALID',
+        `Token của Page không hợp lệ (${page.token_status}), cần xác thực lại trước khi resume`
+      );
+    }
+
+    const updateRes = await client.query(
+      `UPDATE fb_pages
+       SET status = 'active',
+           is_auto_post_enabled = TRUE,
+           pause_reason = NULL,
+           paused_at = NULL,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING
+         id, connected_account_id, fb_page_id, page_name, category, category_list, tasks,
+         status, token_status, reauth_reason, is_auto_post_enabled, pause_reason, paused_at,
+         max_posts_per_day, min_interval_seconds, allowed_time_windows, template_variables,
+         configured_insight_metrics, buc_cooldown_until, last_buc_usage_json, webhook_subscribed,
+         last_synced_at, last_token_checked_at, created_at, updated_at`,
+      [pageId]
+    );
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      pageId,
+      action: 'PAGE_RESUMED',
+      entityType: 'fb_page',
+      entityId: pageId,
+      ipAddress: ip,
+      userAgent,
+      metadata: {
+        previous_status: page.status,
+        previous_pause_reason: page.pause_reason,
+        note: note ?? null,
+      },
+    });
+
+    return updateRes.rows[0];
+  });
+
+  return {
+    page: serializePage(updatedPage),
+  };
+}
+
+/**
+ * M2.11: POST /api/v1/pages/:pageId/reconcile-posts (chỉ admin)
+ * - Đối soát thủ công các target đang kẹt `publishing`, `needs_reconcile = TRUE` hoặc `scheduled_on_fb`
+ *   với `/published_posts` & `/scheduled_posts` trên Graph API.
+ */
+export async function reconcilePagePosts({
+  dbPool,
+  config,
+  graphClient,
+  queueAdapter = null,
+  req,
+  pageId,
+  limit = 10,
+}) {
+  const existsRes = await dbPool.query(`SELECT id FROM fb_pages WHERE id = $1`, [pageId]);
+  if (existsRes.rowCount === 0) {
+    throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page để đối soát bài đăng');
+  }
+
+  const summary = await reconcileTargetsForPage({
+    dbPool,
+    config,
+    graphClient,
+    boss: queueAdapter?.boss ?? null,
+    pageId,
+    limit,
+    requeueIfRetryable: false,
+    actorUserId: req.user.id,
+  });
+
+  const items = Array.isArray(summary?.items) ? summary.items : [];
+
+  await writeAuditLog(dbPool, {
+    userId: req.user.id,
+    pageId,
+    action: 'PAGE_POSTS_RECONCILED',
+    entityType: 'fb_page',
+    entityId: pageId,
+    ipAddress: extractClientIp(req),
+    userAgent: extractSafeUserAgent(req),
+    metadata: {
+      limit,
+      checked_count: summary?.checked ?? items.length,
+      outcomes: items.map((r) => ({ target_id: r.target_id, outcome: r.outcome })),
+    },
+  });
+
+  return {
+    page_id: pageId,
+    checked_count: summary?.checked ?? items.length,
+    summary,
+    results: items,
   };
 }

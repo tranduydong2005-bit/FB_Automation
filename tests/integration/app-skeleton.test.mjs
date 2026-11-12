@@ -303,8 +303,8 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trÆ°á»
       const r2 = await fetch(`${tightUrl}/api/v1/posts`);
       const r3 = await fetch(`${tightUrl}/api/v1/posts`);
 
-      assert.equal(r1.status, 501);
-      assert.equal(r2.status, 501);
+      assert.equal(r1.status, 401);
+      assert.equal(r2.status, 401);
       assert.equal(r3.status, 429);
       assert.ok(Number(r3.headers.get('retry-after')) >= 1);
       const r3Body = await r3.json();

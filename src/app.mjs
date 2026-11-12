@@ -139,12 +139,16 @@ export function createApp({
     dbPool,
     queueAdapter,
     sessionResolver: resolvedSessionResolver,
+    graphClient,
+    fetchImpl,
   });
   const postsModule = createPostsRouter({
     config,
     dbPool,
     queueAdapter,
     sessionResolver: resolvedSessionResolver,
+    graphClient,
+    fetchImpl,
   });
   const mediaModule = createMediaRouter({
     config,

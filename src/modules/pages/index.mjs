@@ -15,9 +15,12 @@ import {
   requireRole,
 } from '../../middleware/security.mjs';
 import { createDbSessionResolver } from '../auth/index.mjs';
+import { createGraphClient } from '../../infra/graph-client.mjs';
 import {
   getPageDetailsForUser,
   listPagesForUser,
+  reconcilePagePosts,
+  resumePageAutoPost,
   updatePageConfig,
 } from './service.mjs';
 
@@ -89,6 +92,18 @@ export const UpdatePageConfigBodySchema = z
 
 const UuidParamSchema = z.string().uuid('pageId phải là UUID hợp lệ');
 
+export const ResumePageBodySchema = z
+  .object({
+    note: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export const ReconcilePostsBodySchema = z
+  .object({
+    limit: z.number().int().min(1).max(25).default(10),
+  })
+  .strict();
+
 function parseWithSchema(schema, payload) {
   const result = schema.safeParse(payload);
   if (!result.success) {
@@ -102,7 +117,16 @@ function parseWithSchema(schema, payload) {
   return result.data;
 }
 
-export function createPagesRouter({ config, dbPool = null, queueAdapter = null, sessionResolver = null }) {
+export function createPagesRouter({
+  config,
+  dbPool = null,
+  queueAdapter = null,
+  sessionResolver = null,
+  graphClient = null,
+  fetchImpl = null,
+}) {
+  const resolvedGraphClient =
+    graphClient || createGraphClient({ config, fetchImpl: fetchImpl || globalThis.fetch });
   const router = Router();
   const resolvedSessionFn =
     sessionResolver || (dbPool ? createDbSessionResolver({ dbPool, config }) : null);
@@ -175,13 +199,65 @@ export function createPagesRouter({ config, dbPool = null, queueAdapter = null, 
   const notImplemented = (_req, _res, next) =>
     next(new AppError(501, 'NOT_IMPLEMENTED', 'Endpoint mở rộng của pages sẽ cài đặt ở đợt sau'));
 
-  router.post('/:pageId/resume', requireAuth, requireCsrfAndOrigin, requireAdmin, notImplemented);
+  // M2.10: POST /api/v1/pages/:pageId/resume
+  router.post(
+    '/:pageId/resume',
+    requireAuth,
+    requireCsrfAndOrigin,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+        const body = parseWithSchema(ResumePageBodySchema, req.body || {});
+        const data = await resumePageAutoPost({
+          dbPool,
+          req,
+          pageId,
+          note: body.note,
+        });
+        return res.status(200).json(
+          buildSuccessBody({
+            dryRun: req.effectiveDryRun,
+            requestId: req.requestId,
+            data,
+          })
+        );
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
+
+  // M2.11: POST /api/v1/pages/:pageId/reconcile-posts
   router.post(
     '/:pageId/reconcile-posts',
     requireAuth,
     requireCsrfAndOrigin,
     requireAdmin,
-    notImplemented
+    async (req, res, next) => {
+      try {
+        const pageId = parseWithSchema(UuidParamSchema, req.params.pageId);
+        const body = parseWithSchema(ReconcilePostsBodySchema, req.body || {});
+        const data = await reconcilePagePosts({
+          dbPool,
+          config,
+          graphClient: resolvedGraphClient,
+          queueAdapter,
+          req,
+          pageId,
+          limit: body.limit,
+        });
+        return res.status(200).json(
+          buildSuccessBody({
+            dryRun: req.effectiveDryRun,
+            requestId: req.requestId,
+            data,
+          })
+        );
+      } catch (err) {
+        return next(err);
+      }
+    }
   );
   router.post(
     '/:pageId/webhook-subscribe',

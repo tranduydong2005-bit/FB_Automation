@@ -9,20 +9,32 @@ import { fileURLToPath } from 'node:url';
 import { logger } from './common/logger.mjs';
 import { loadEnvConfig } from './config/env.mjs';
 import { createDbPool } from './infra/db.mjs';
+import { createGraphClient } from './infra/graph-client.mjs';
 import { createWorkerQueueAdapter } from './infra/queue.mjs';
+import { registerPostWorkers } from './modules/posts/worker.mjs';
 
-export async function startWorkerProcess(rawEnv = process.env) {
+export async function startWorkerProcess(rawEnv = process.env, { fetchImpl = undefined } = {}) {
   const config = loadEnvConfig(rawEnv);
   const dbPool = createDbPool({
     connectionString: config.DATABASE_URL,
     max: config.DB_POOL_MAX_WORKER,
     applicationName: 'fb_automation_worker',
   });
+  const graphClient = createGraphClient({
+    config,
+    fetchImpl: fetchImpl || globalThis.fetch,
+  });
 
   let workerQueue;
   try {
     await dbPool.query('SELECT 1');
     workerQueue = await createWorkerQueueAdapter({ pool: dbPool });
+    await registerPostWorkers({
+      boss: workerQueue.boss,
+      dbPool,
+      config,
+      graphClient,
+    });
   } catch (err) {
     logger.error('Worker startup failed', { error: err?.message });
     await dbPool.end().catch(() => {});

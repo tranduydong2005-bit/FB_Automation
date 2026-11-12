@@ -24,6 +24,7 @@ export const DEFAULT_STANDARD_OAUTH_SCOPES = Object.freeze([
 export class GraphApiError extends AppError {
   constructor({
     statusCode = 502,
+    httpStatus = null,
     code = 'GRAPH_API_ERROR',
     message,
     fbCode = null,
@@ -33,9 +34,13 @@ export class GraphApiError extends AppError {
     errorUserTitle = null,
     errorUserMsg = null,
     isTransient = false,
+    isAmbiguousAfterSend = false,
+    bucUsage = null,
+    estimatedTimeToRegainAccessMinutes = null,
   }) {
     super(statusCode, code, message);
     this.name = 'GraphApiError';
+    this.httpStatus = httpStatus;
     this.fbCode = fbCode;
     this.fbSubcode = fbSubcode;
     this.fbType = fbType;
@@ -43,7 +48,55 @@ export class GraphApiError extends AppError {
     this.errorUserTitle = errorUserTitle;
     this.errorUserMsg = errorUserMsg;
     this.isTransient = isTransient;
+    this.isAmbiguousAfterSend = isAmbiguousAfterSend;
+    this.bucUsage = bucUsage;
+    this.estimatedTimeToRegainAccessMinutes = estimatedTimeToRegainAccessMinutes;
   }
+}
+
+function parseUsageHeaders(headers) {
+  if (!headers || typeof headers.get !== 'function') {
+    return { bucUsage: null, estimatedTimeToRegainAccessMinutes: null };
+  }
+  let bucUsage = null;
+  let regainMin = null;
+
+  const rawBuc = headers.get('x-business-use-case-usage') || headers.get('x-app-usage');
+  if (rawBuc) {
+    try {
+      bucUsage = JSON.parse(rawBuc);
+      if (bucUsage && typeof bucUsage === 'object') {
+        const inspect = (obj) => {
+          if (Array.isArray(obj)) {
+            for (const item of obj) inspect(item);
+          } else if (obj && typeof obj === 'object') {
+            if (typeof obj.estimated_time_to_regain_access === 'number') {
+              regainMin = Math.max(regainMin ?? 0, obj.estimated_time_to_regain_access);
+            }
+            for (const val of Object.values(obj)) {
+              if (val && typeof val === 'object') inspect(val);
+            }
+          }
+        };
+        inspect(bucUsage);
+      }
+    } catch {
+      bucUsage = null;
+    }
+  }
+
+  const retryAfterRaw = headers.get('retry-after');
+  if (retryAfterRaw && regainMin === null) {
+    const sec = Number(retryAfterRaw);
+    if (Number.isFinite(sec) && sec > 0) {
+      regainMin = Math.ceil(sec / 60);
+    }
+  }
+
+  return {
+    bucUsage,
+    estimatedTimeToRegainAccessMinutes: regainMin,
+  };
 }
 
 export function computeAppSecretProof(accessToken, appSecret) {
@@ -120,6 +173,7 @@ export function createGraphClient({
         code: 'GRAPH_API_UNREACHABLE',
         message: `Không thể kết nối Meta Graph API (${logLabel}): ${safeMsg}`,
         isTransient: true,
+        isAmbiguousAfterSend: true,
       });
     } finally {
       clearTimeout(timer);
@@ -136,6 +190,7 @@ export function createGraphClient({
 
     if (!response.ok || parsed?.error) {
       const fbErr = parsed?.error || {};
+      const usageMeta = parseUsageHeaders(response.headers);
       const safeFbMessage = redactString(
         String(fbErr.message || `HTTP ${response.status}`),
         [config.FB_APP_SECRET]
@@ -151,8 +206,15 @@ export function createGraphClient({
         error: safeFbMessage,
       });
 
+      const fbNumericCode = fbErr.code !== undefined && fbErr.code !== null ? Number(fbErr.code) : null;
+      const isAmbiguous =
+        response.status >= 500 ||
+        fbNumericCode === 1 ||
+        fbNumericCode === 2;
+
       throw new GraphApiError({
         statusCode: 502,
+        httpStatus: response.status,
         code: 'GRAPH_API_ERROR',
         message: `Lỗi từ Meta Graph API (${logLabel}): ${safeFbMessage}`,
         fbCode: fbErr.code ?? null,
@@ -165,7 +227,10 @@ export function createGraphClient({
         errorUserMsg: fbErr.error_user_msg
           ? redactString(String(fbErr.error_user_msg), [config.FB_APP_SECRET])
           : null,
-        isTransient: Boolean(fbErr.is_transient || response.status >= 500),
+        isTransient: Boolean(fbErr.is_transient || response.status >= 500 || response.status === 429),
+        isAmbiguousAfterSend: isAmbiguous,
+        bucUsage: usageMeta.bucUsage,
+        estimatedTimeToRegainAccessMinutes: usageMeta.estimatedTimeToRegainAccessMinutes,
       });
     }
 
@@ -313,6 +378,92 @@ export function createGraphClient({
     return pages;
   }
 
+  /**
+   * Đăng bài text / link lên Page (`POST /{page-id}/feed`).
+   * Hỗ trợ đăng ngay (`published=true`) hoặc hẹn giờ native trên Facebook (`published=false`, `scheduled_publish_time`).
+   * (Cần đối chiếu tài liệu Meta cho các tham số mở rộng khác khi triển khai Đợt 3+)
+   */
+  async function publishFeedPost({
+    fbPageId,
+    pageAccessToken,
+    message = undefined,
+    link = undefined,
+    published = true,
+    scheduledPublishTime = undefined,
+  }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const form = new URLSearchParams({
+      appsecret_proof: proof,
+    });
+    if (typeof message === 'string' && message.length > 0) {
+      form.set('message', message);
+    }
+    if (typeof link === 'string' && link.length > 0) {
+      form.set('link', link);
+    }
+    if (published === false) {
+      form.set('published', 'false');
+      if (scheduledPublishTime !== undefined && scheduledPublishTime !== null) {
+        form.set('scheduled_publish_time', String(scheduledPublishTime));
+      }
+    }
+
+    return requestJson({
+      method: 'POST',
+      url: `${versionPrefix}/${encodeURIComponent(String(fbPageId))}/feed`,
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+      logLabel: 'POST /{page-id}/feed',
+    });
+  }
+
+  /**
+   * Lấy danh sách bài đã đăng gần đây trên Page để đối soát (`GET /{page-id}/published_posts`).
+   */
+  async function listPublishedPosts({ fbPageId, pageAccessToken, limit = 10 }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPageId))}/published_posts`);
+    url.searchParams.set('fields', 'id,message,created_time,permalink_url');
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('appsecret_proof', proof);
+
+    const payload = await requestJson({
+      method: 'GET',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'GET /{page-id}/published_posts',
+    });
+
+    return Array.isArray(payload.data) ? payload.data : [];
+  }
+
+  /**
+   * Lấy danh sách bài đang hẹn giờ trực tiếp trên Facebook để đối soát (`GET /{page-id}/scheduled_posts`).
+   */
+  async function listScheduledPosts({ fbPageId, pageAccessToken, limit = 10 }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPageId))}/scheduled_posts`);
+    url.searchParams.set('fields', 'id,message,created_time,scheduled_publish_time,permalink_url');
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('appsecret_proof', proof);
+
+    const payload = await requestJson({
+      method: 'GET',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'GET /{page-id}/scheduled_posts',
+    });
+
+    return Array.isArray(payload.data) ? payload.data : [];
+  }
+
   return {
     computeAppSecretProof: (token) => computeAppSecretProof(token, config.FB_APP_SECRET),
     exchangeCodeForShortLivedToken,
@@ -320,5 +471,8 @@ export function createGraphClient({
     debugToken,
     getMe,
     listAllManagedPages,
+    publishFeedPost,
+    listPublishedPosts,
+    listScheduledPosts,
   };
 }

@@ -58,17 +58,30 @@ test('Bảo vệ an toàn: Từ chối chạy down/test nếu tên DB không k�
   assert.match(sanitized, /password=\[REDACTED\]/);
 });
 
-test('Migration runner: chạy up -> down -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
+test('Migration runner: chạy up -> down (002 & 001) -> up trên fb_automation_test cập nhật đúng bảng schema_migrations và không dùng pgcrypto', async () => {
   await runMigrations('up', { database: DB_NAME });
-  await runMigrations('down', { database: DB_NAME });
-  const afterDown = await runMigrations('status', { database: DB_NAME });
-  assert.equal(afterDown[0].status, 'pending');
 
+  // Rollback 002 rồi 001
+  const down002 = await runMigrations('down', { database: DB_NAME });
+  assert.equal(down002[0].version, '002');
+  const down001 = await runMigrations('down', { database: DB_NAME });
+  assert.equal(down001[0].version, '001');
+
+  const afterAllDown = await runMigrations('status', { database: DB_NAME });
+  assert.equal(afterAllDown.length, 2);
+  assert.equal(afterAllDown[0].status, 'pending');
+  assert.equal(afterAllDown[1].status, 'pending');
+
+  // Chạy lại up cho cả 001 và 002
   await runMigrations('up', { database: DB_NAME });
   const afterUp = await runMigrations('status', { database: DB_NAME });
+  assert.equal(afterUp.length, 2);
   assert.equal(afterUp[0].version, '001');
   assert.equal(afterUp[0].status, 'applied');
   assert.equal(afterUp[0].checksum_match, true);
+  assert.equal(afterUp[1].version, '002');
+  assert.equal(afterUp[1].status, 'applied');
+  assert.equal(afterUp[1].checksum_match, true);
 
   const extRows = queryJson(`SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'`);
   assert.equal(extRows.length, 0, 'Không được cài đặt extension pgcrypto không cần thiết');
@@ -404,5 +417,71 @@ WHERE id = '00000000-0000-0000-0000-000000000301';
 
 ROLLBACK;
 `)
+  );
+});
+
+test('Migration 002: Bảng sessions (token_hash 32-byte), khóa tạm users, và bảng idempotency_keys hoạt động đúng ràng buộc', () => {
+  // Kiểm tra insert hợp lệ vào sessions và idempotency_keys
+  assert.doesNotThrow(() =>
+    execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role, failed_login_attempts, locked_until)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin', 5, NOW() + INTERVAL '15 minutes');
+
+INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at, ip, user_agent)
+VALUES (
+  '00000000-0000-0000-0000-000000000001',
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+  NOW() + INTERVAL '8 hours',
+  '127.0.0.1',
+  'NodeTest/1.0'
+);
+
+INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, response_body, status_code, expires_at)
+VALUES (
+  'k_hash_001',
+  '00000000-0000-0000-0000-000000000001',
+  'POST /api/v1/posts',
+  'req_hash_001',
+  '{"ok":true,"dry_run":true}'::jsonb,
+  201,
+  NOW() + INTERVAL '24 hours'
+);
+ROLLBACK;
+`)
+  );
+
+  // Kiểm tra trùng khóa (user_id, endpoint, key_hash) bị chặn bởi PRIMARY KEY
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
+
+INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, status_code, expires_at)
+VALUES ('k_dup', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', 'req_1', 201, NOW() + INTERVAL '1 hour');
+
+INSERT INTO idempotency_keys (key_hash, user_id, endpoint, request_hash, status_code, expires_at)
+VALUES ('k_dup', '00000000-0000-0000-0000-000000000001', 'POST /api/v1/posts', 'req_2_different', 201, NOW() + INTERVAL '1 hour');
+COMMIT;
+`),
+    /duplicate key value violates unique constraint "idempotency_keys_pkey"/
+  );
+
+  // Kiểm tra CHECK expires_at > created_at trên bảng sessions
+  assert.throws(
+    () =>
+      execSqlBlock(`
+BEGIN;
+INSERT INTO users (id, email, password_hash, full_name, role)
+VALUES ('00000000-0000-0000-0000-000000000001', 'admin@test.local', 'hash', 'Admin', 'admin');
+
+INSERT INTO sessions (user_id, token_hash, csrf_token_hash, created_at, expires_at)
+VALUES ('00000000-0000-0000-0000-000000000001', 'hash_a', 'csrf_a', NOW(), NOW() - INTERVAL '1 minute');
+COMMIT;
+`),
+    /violates check constraint "chk_sessions_expires_after_created"/
   );
 });

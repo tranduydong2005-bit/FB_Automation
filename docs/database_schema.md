@@ -2,9 +2,11 @@
 
 Tài liệu này mô tả chi tiết schema cơ sở dữ liệu PostgreSQL (đã kiểm thử thực tế trên PostgreSQL 17), bám sát kiến trúc tại [architecture.md](file:///Users/wter/Downloads/FB_Automation/docs/architecture.md) và đã cập nhật đầy đủ theo review kỹ thuật.
 
-Các file thuộc Bước (b):
-- Up migration: [001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)
-- Down migration (rollback): [001_initial_schema.down.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.down.sql)
+Các file thuộc Bước (b) & bổ sung ở Bước (c):
+- Up migration 001: [001_initial_schema.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.sql)
+- Down migration 001: [001_initial_schema.down.sql](file:///Users/wter/Downloads/FB_Automation/migrations/001_initial_schema.down.sql)
+- Up migration 002 (`sessions` & `idempotency_keys`): [002_sessions_and_idempotency.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.sql)
+- Down migration 002: [002_sessions_and_idempotency.down.sql](file:///Users/wter/Downloads/FB_Automation/migrations/002_sessions_and_idempotency.down.sql)
 - Công cụ chạy migration có bảng theo dõi phiên bản (`schema_migrations`): [migrate.mjs](file:///Users/wter/Downloads/FB_Automation/scripts/migrate.mjs)
 - Bộ test kiểm chứng ràng buộc schema: [schema-constraints.test.mjs](file:///Users/wter/Downloads/FB_Automation/tests/db/schema-constraints.test.mjs)
 
@@ -30,17 +32,19 @@ Các file thuộc Bước (b):
 
 ---
 
-## 2. Tổng quan 16 Bảng Nghiệp vụ (Schema `public`)
+## 2. Tổng quan 18 Bảng Nghiệp vụ (Schema `public` qua Migration 001 & 002)
 
 | Nhóm | Bảng | Mục đích & Điểm thiết kế cốt lõi |
 | :--- | :--- | :--- |
-| **1. Người dùng & Phân quyền** | `users` | Lưu tài khoản `admin` và `sub_user` (người dùng phụ do Admin cấp). Khóa tài khoản qua cờ `is_active`. |
+| **1. Người dùng, Session & Phân quyền** | `users` | Lưu tài khoản `admin` và `sub_user`. Khóa tài khoản qua cờ `is_active`; theo dõi đăng nhập sai (`failed_login_attempts`, `last_failed_login_at`, `locked_until`). |
+| | `sessions` *(Migration 002)* | Lưu phiên đăng nhập bằng băm SHA-256 của token ngẫu nhiên 32-byte (`token_hash`), `csrf_token_hash`, `created_at`, `expires_at`, `revoked_at`, `ip`, `user_agent`. |
 | | `user_page_permissions` | Gán quyền chi tiết (`can_create_post`, `can_schedule_post`, `can_publish_now`, `can_view_insights`) cho từng `sub_user` trên từng `fb_pages`. `admin` mặc định thấy mọi Page. |
 | **2. OAuth & Token chính** | `oauth_states` | Lưu `state_hash` (SHA-256) dùng 1 lần (`consumed_at`) kèm hạn `expires_at` chống CSRF. Mặc định `login_mode = 'business'`. |
 | | `fb_connected_accounts` | Lưu tài khoản Facebook chính kết nối OAuth (`login_mode = 'business'` kèm `login_config_id` cho `FB_LOGIN_CONFIG_ID`). Token dài hạn (`encrypted_user_token`) mã hóa **AES-256-GCM** kèm `encryption_key_id`, `encryption_iv`, `encryption_auth_tag`. Theo dõi `token_status` và `reauth_instructions`. |
 | **3. Facebook Pages & Nhóm** | `fb_pages` | Lưu danh sách Page đồng bộ từ `/me/accounts`. Lưu Page Access Token mã hóa AES-256-GCM kèm `encryption_key_id`. Có `is_auto_post_enabled`, `pause_reason` (`'META_ERROR_368'`), `configured_insight_metrics` mặc định mảng rỗng `'{}'`, và `buc_cooldown_until` (cho mã lỗi 80001 / rate limit). |
 | | `page_groups`, `page_group_members` | Gom nhóm các Page để đăng bài hàng loạt theo nhóm. |
-| **4. Media, Bài đăng & Lịch** | `media_assets` | Quản lý ảnh/video: `local_file` (`storage_path` từ `multer`) trước, `remote_url` sau; lưu `sha256_checksum`. |
+| **4. Media, Bài đăng, Lịch & Idempotency** | `idempotency_keys` *(Migration 002)* | Lưu `(user_id, endpoint, key_hash)`, `request_hash`, `response_body`, `status_code`, `expires_at` để đảm bảo idempotency cho các request tạo/đặt lịch/đăng bài và trả `409 IDEMPOTENCY_CONFLICT` khi cùng khóa khác nội dung. |
+| | `media_assets` | Quản lý ảnh/video: `local_file` (`storage_path` từ `multer`) trước, `remote_url` sau; lưu `sha256_checksum`. |
 | | `recurring_schedules` | Cấu hình lịch đăng lặp lại `daily` / `weekly` theo múi giờ `Asia/Ho_Chi_Minh`. |
 | | `posts` | Bài đăng gốc (`text`, `link`, `photo`, `multi_photo`, `video`). Vòng đời: `draft` → `scheduled` → `processing` → `completed` / `partial_failed` / `failed` (`cancelled`). |
 | | `post_media` | Bảng nối `posts` và `media_assets` có `sort_order`. |

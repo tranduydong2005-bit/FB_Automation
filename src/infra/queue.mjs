@@ -146,6 +146,41 @@ export async function verifyQueuesReady(boss, requiredQueues = QUEUE_DEFINITIONS
 }
 
 /**
+ * Đẩy job `post-publish-page` mới trong cùng DB transaction (`txDb`).
+ * Nếu `send()` trả về `null` (vi phạm singletonKey), ném lỗi `409 QUEUE_ENQUEUE_CONFLICT` để rollback transaction.
+ */
+export async function sendPostPublishTargetJob(
+  boss,
+  targetId,
+  payload = {},
+  { scheduledFor = null, txDb } = {}
+) {
+  if (!boss) {
+    throw new AppError(503, 'QUEUE_UNAVAILABLE', 'Hàng đợi pg-boss chưa sẵn sàng để xếp hàng đăng bài');
+  }
+  const options = {
+    singletonKey: String(targetId),
+    db: txDb,
+  };
+  if (scheduledFor) {
+    options.startAfter = scheduledFor;
+  }
+  const jobId = await boss.send(
+    QUEUE_NAMES.POST_PUBLISH_PAGE,
+    { postTargetId: targetId, ...payload },
+    options
+  );
+  if (!jobId) {
+    throw new AppError(
+      409,
+      'QUEUE_ENQUEUE_CONFLICT',
+      `Không thể tạo job mới cho post_target ${targetId} do xung đột singletonKey trên hàng đợi`
+    );
+  }
+  return jobId;
+}
+
+/**
  * Khởi tạo Queue Adapter cho API Server (`migrate: false`, fail-fast nếu schema hoặc queue chưa sẵn sàng).
  */
 export async function createApiQueueAdapter({ pool, schema = 'pgboss', startAttempts = 1 }) {
@@ -174,26 +209,7 @@ export async function createApiQueueAdapter({ pool, schema = 'pgboss', startAtte
      * Nếu `send()` trả về `null` (vi phạm bất biến singletonKey mới), ném lỗi ngay để ROLLBACK transaction.
      */
     async enqueueNewPostTarget(targetId, payload, { scheduledFor, txDb }) {
-      const options = {
-        singletonKey: String(targetId),
-        db: txDb,
-      };
-      if (scheduledFor) {
-        options.startAfter = scheduledFor;
-      }
-      const jobId = await boss.send(
-        QUEUE_NAMES.POST_PUBLISH_PAGE,
-        { postTargetId: targetId, ...payload },
-        options
-      );
-      if (!jobId) {
-        throw new AppError(
-          409,
-          'QUEUE_ENQUEUE_CONFLICT',
-          `Không thể tạo job mới cho post_target ${targetId} do xung đột singletonKey trên hàng đợi`
-        );
-      }
-      return jobId;
+      return sendPostPublishTargetJob(boss, targetId, payload, { scheduledFor, txDb });
     },
     async checkReady() {
       await verifyQueuesReady(boss);

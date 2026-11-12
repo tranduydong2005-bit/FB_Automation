@@ -772,18 +772,44 @@ describe('Integration Test (fb_automation_test): Module 2 Posts, Idempotency & W
     );
     const dryConflictTargetId = dryTargetRes.rows[0].id;
 
-    // Ép job chạy với server config DRY_RUN=false khi target cũ mang is_dry_run=TRUE -> đụng 23505 -> hủy sạch không retry
-    const dupOutcome = await processPostPublishPageJob({
-      dbPool: pool,
-      config,
-      graphClient,
-      boss: null,
-      job: {
-        id: crypto.randomUUID(),
-        data: { postTargetId: dryConflictTargetId, dryRun: false },
-        signal: new AbortController().signal,
-      },
-    });
+    // Mô phỏng lỗi PG unique_violation 23505 (ví dụ khi xung đột real target) bằng trigger tạm trên test DB,
+    // giữ nguyên công thức một chiều `effectiveDryRun = config.DRY_RUN || currentTarget.is_dry_run`
+    const fnName = `test_sim_23505_${String(testSuffix).replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const trgName = `trg_${fnName}`;
+    await pool.query(
+      `CREATE OR REPLACE FUNCTION ${fnName}() RETURNS trigger AS $$
+       BEGIN
+         IF NEW.id = '${dryConflictTargetId}'::uuid AND NEW.status = 'publishing' THEN
+           RAISE EXCEPTION 'duplicate key value violates unique constraint uq_post_targets_real_once'
+             USING ERRCODE = '23505';
+         END IF;
+         RETURN NEW;
+       END;
+       $$ LANGUAGE plpgsql`
+    );
+    await pool.query(
+      `CREATE TRIGGER ${trgName}
+       BEFORE UPDATE ON post_targets
+       FOR EACH ROW EXECUTE FUNCTION ${fnName}()`
+    );
+
+    let dupOutcome;
+    try {
+      dupOutcome = await processPostPublishPageJob({
+        dbPool: pool,
+        config,
+        graphClient,
+        boss: null,
+        job: {
+          id: crypto.randomUUID(),
+          data: { postTargetId: dryConflictTargetId },
+          signal: new AbortController().signal,
+        },
+      });
+    } finally {
+      await pool.query(`DROP TRIGGER IF EXISTS ${trgName} ON post_targets`);
+      await pool.query(`DROP FUNCTION IF EXISTS ${fnName}()`);
+    }
     assert.equal(dupOutcome.outcome, 'cancelled_duplicate_23505');
 
     const after23505 = await pool.query(

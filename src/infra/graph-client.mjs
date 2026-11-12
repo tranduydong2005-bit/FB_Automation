@@ -8,6 +8,8 @@
  * - Che sạch mọi thông tin nhạy cảm qua `logger.mjs` khi có lỗi Graph API.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { hmacSha256Hex } from '../common/crypto.mjs';
 import { logger, redactString } from '../common/logger.mjs';
 import { AppError } from '../common/errors.mjs';
@@ -139,12 +141,23 @@ export function createGraphClient({
   const baseOrigin = new URL(graphBaseOrigin).origin;
   const versionPrefix = `${baseOrigin}/${version}`;
 
-  async function requestJson({ method, url, headers = {}, body = undefined, logLabel }) {
+  async function requestJson({
+    method,
+    url,
+    headers = {},
+    body = undefined,
+    logLabel,
+    signal = undefined,
+    requestTimeoutMs = timeoutMs,
+  }) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
     if (typeof timer.unref === 'function') {
       timer.unref();
     }
+    const combinedSignal = signal
+      ? AbortSignal.any([controller.signal, signal])
+      : controller.signal;
 
     let response;
     let rawText = '';
@@ -156,7 +169,7 @@ export function createGraphClient({
           ...headers,
         },
         body,
-        signal: controller.signal,
+        signal: combinedSignal,
       });
       rawText = await response.text();
     } catch (err) {
@@ -379,17 +392,19 @@ export function createGraphClient({
   }
 
   /**
-   * Đăng bài text / link lên Page (`POST /{page-id}/feed`).
+   * Đăng bài text / link / multi_photo (`attached_media`) lên Page (`POST /{page-id}/feed`).
    * Hỗ trợ đăng ngay (`published=true`) hoặc hẹn giờ native trên Facebook (`published=false`, `scheduled_publish_time`).
-   * (Cần đối chiếu tài liệu Meta cho các tham số mở rộng khác khi triển khai Đợt 3+)
+   * (Cần đối chiếu tài liệu Meta cho các tham số mở rộng và giới hạn `attached_media`.)
    */
   async function publishFeedPost({
     fbPageId,
     pageAccessToken,
     message = undefined,
     link = undefined,
+    attachedMediaIds = undefined,
     published = true,
     scheduledPublishTime = undefined,
+    signal = undefined,
   }) {
     const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
     const form = new URLSearchParams({
@@ -400,6 +415,11 @@ export function createGraphClient({
     }
     if (typeof link === 'string' && link.length > 0) {
       form.set('link', link);
+    }
+    if (Array.isArray(attachedMediaIds) && attachedMediaIds.length > 0) {
+      attachedMediaIds.forEach((mediaId, idx) => {
+        form.set(`attached_media[${idx}]`, JSON.stringify({ media_fbid: String(mediaId) }));
+      });
     }
     if (published === false) {
       form.set('published', 'false');
@@ -417,6 +437,272 @@ export function createGraphClient({
       },
       body: form.toString(),
       logLabel: 'POST /{page-id}/feed',
+      signal,
+    });
+  }
+
+  /**
+   * Đăng ảnh đơn hoặc upload ảnh tạm (`published=false`) qua `POST /{page-id}/photos`.
+   * Cần đối chiếu tài liệu Meta cho giới hạn kích thước, trường trả về (`id` vs `post_id`) và lịch hẹn native.
+   */
+  async function publishPhotoPost({
+    fbPageId,
+    pageAccessToken,
+    caption = undefined,
+    imageBuffer = undefined,
+    imagePath = undefined,
+    filename = 'image.jpg',
+    mimeType = 'image/jpeg',
+    imageUrl = undefined,
+    published = true,
+    scheduledPublishTime = undefined,
+    signal = undefined,
+  }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const form = new FormData();
+    form.set('appsecret_proof', proof);
+    form.set('published', published ? 'true' : 'false');
+    if (typeof caption === 'string' && caption.length > 0) {
+      form.set('caption', caption);
+    }
+    if (published === false && scheduledPublishTime !== undefined && scheduledPublishTime !== null) {
+      form.set('scheduled_publish_time', String(scheduledPublishTime));
+    }
+
+    if (imageBuffer || imagePath) {
+      const buf = imageBuffer || (await fs.promises.readFile(imagePath));
+      const resolvedName = imagePath ? path.basename(imagePath) : filename;
+      form.set('source', new Blob([buf], { type: mimeType }), resolvedName);
+    } else if (imageUrl) {
+      form.set('url', String(imageUrl));
+    } else {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Thiếu nguồn ảnh (file hoặc url) khi gọi /{page-id}/photos');
+    }
+
+    return requestJson({
+      method: 'POST',
+      url: `${versionPrefix}/${encodeURIComponent(String(fbPageId))}/photos`,
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      body: form,
+      logLabel: published ? 'POST /{page-id}/photos' : 'POST /{page-id}/photos (unpublished)',
+      signal,
+    });
+  }
+
+  async function uploadUnpublishedPhoto(params) {
+    return publishPhotoPost({ ...params, published: false, caption: undefined });
+  }
+
+  /**
+   * Đăng video qua Resumable Upload 3 pha (`start` -> `transfer` -> `finish`) hoặc `file_url`.
+   * Cần đối chiếu tài liệu Meta về endpoint (`graph.facebook.com` vs `graph-video.facebook.com`),
+   * tham số `upload_phase` và giới hạn chunk/dung lượng video.
+   */
+  async function publishVideoResumable({
+    fbPageId,
+    pageAccessToken,
+    videoPath = undefined,
+    videoBuffer = undefined,
+    fileSize = undefined,
+    videoUrl = undefined,
+    title = undefined,
+    description = undefined,
+    filename = 'video.mp4',
+    mimeType = 'video/mp4',
+    published = true,
+    scheduledPublishTime = undefined,
+    signal = undefined,
+  }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const endpoint = `${versionPrefix}/${encodeURIComponent(String(fbPageId))}/videos`;
+
+    if (videoUrl && !videoPath && !videoBuffer) {
+      const form = new URLSearchParams({
+        appsecret_proof: proof,
+        file_url: String(videoUrl),
+        published: published ? 'true' : 'false',
+      });
+      if (typeof title === 'string' && title.length > 0) form.set('title', title);
+      if (typeof description === 'string' && description.length > 0) form.set('description', description);
+      if (!published && scheduledPublishTime !== undefined && scheduledPublishTime !== null) {
+        form.set('scheduled_publish_time', String(scheduledPublishTime));
+      }
+      return requestJson({
+        method: 'POST',
+        url: endpoint,
+        headers: {
+          Authorization: `Bearer ${pageAccessToken}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+        logLabel: 'POST /{page-id}/videos (file_url)',
+        signal,
+      });
+    }
+
+    if (!videoPath && !videoBuffer) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Thiếu nguồn video khi gọi /{page-id}/videos');
+    }
+
+    const totalSize = Number(
+      fileSize ?? (videoBuffer ? videoBuffer.length : (await fs.promises.stat(videoPath)).size)
+    );
+    const resolvedFilename = videoPath ? path.basename(videoPath) : filename;
+
+    // Pha 1: start
+    const startForm = new URLSearchParams({
+      appsecret_proof: proof,
+      upload_phase: 'start',
+      file_size: String(totalSize),
+    });
+    const startRes = await requestJson({
+      method: 'POST',
+      url: endpoint,
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: startForm.toString(),
+      logLabel: 'POST /{page-id}/videos (start)',
+      signal,
+    });
+
+    const uploadSessionId = startRes?.upload_session_id;
+    let startOffset = Number(startRes?.start_offset ?? 0);
+    let endOffset = Number(startRes?.end_offset ?? totalSize);
+    if (!uploadSessionId) {
+      throw new GraphApiError({
+        statusCode: 502,
+        code: 'GRAPH_API_INVALID_RESPONSE',
+        message: 'Meta Graph API không trả về upload_session_id ở pha start video',
+      });
+    }
+
+    // Pha 2: transfer từng chunk (đọc tuần tự từ fileHandle để tránh nạp 200MB vào RAM)
+    let fileHandle = null;
+    try {
+      if (!videoBuffer) {
+        fileHandle = await fs.promises.open(videoPath, 'r');
+      }
+      let chunkSafety = 0;
+      const maxChunks = Math.max(64, Math.ceil(totalSize / 1024) + 16);
+      while (startOffset < totalSize && chunkSafety < maxChunks) {
+        chunkSafety += 1;
+        if (signal?.aborted) {
+          throw new GraphApiError({
+            statusCode: 502,
+            code: 'GRAPH_API_UNREACHABLE',
+            message: 'Upload video bị hủy do job.signal aborted',
+            isTransient: true,
+            isAmbiguousAfterSend: true,
+          });
+        }
+        const safeEnd = Math.min(totalSize, Math.max(startOffset + 1, endOffset));
+        const chunkLen = safeEnd - startOffset;
+        let chunkBuf;
+        if (videoBuffer) {
+          chunkBuf = videoBuffer.subarray(startOffset, safeEnd);
+        } else {
+          chunkBuf = Buffer.allocUnsafe(chunkLen);
+          const { bytesRead } = await fileHandle.read(chunkBuf, 0, chunkLen, startOffset);
+          if (bytesRead <= 0) break;
+          if (bytesRead < chunkLen) {
+            chunkBuf = chunkBuf.subarray(0, bytesRead);
+          }
+        }
+
+        const transferForm = new FormData();
+        transferForm.set('appsecret_proof', proof);
+        transferForm.set('upload_phase', 'transfer');
+        transferForm.set('upload_session_id', String(uploadSessionId));
+        transferForm.set('start_offset', String(startOffset));
+        transferForm.set(
+          'video_file_chunk',
+          new Blob([chunkBuf], { type: mimeType }),
+          resolvedFilename
+        );
+
+        const transferRes = await requestJson({
+          method: 'POST',
+          url: endpoint,
+          headers: {
+            Authorization: `Bearer ${pageAccessToken}`,
+          },
+          body: transferForm,
+          logLabel: `POST /{page-id}/videos (transfer chunk ${chunkSafety})`,
+          signal,
+        });
+
+        const nextStart = Number(transferRes?.start_offset ?? safeEnd);
+        const nextEnd = Number(transferRes?.end_offset ?? totalSize);
+        if (nextStart <= startOffset) {
+          startOffset = safeEnd;
+          endOffset = totalSize;
+        } else {
+          startOffset = nextStart;
+          endOffset = nextEnd;
+        }
+      }
+    } finally {
+      if (fileHandle) {
+        await fileHandle.close().catch(() => {});
+      }
+    }
+
+    // Pha 3: finish
+    const finishForm = new URLSearchParams({
+      appsecret_proof: proof,
+      upload_phase: 'finish',
+      upload_session_id: String(uploadSessionId),
+      published: published ? 'true' : 'false',
+    });
+    if (typeof title === 'string' && title.length > 0) {
+      finishForm.set('title', title);
+    }
+    if (typeof description === 'string' && description.length > 0) {
+      finishForm.set('description', description);
+    }
+    if (!published && scheduledPublishTime !== undefined && scheduledPublishTime !== null) {
+      finishForm.set('scheduled_publish_time', String(scheduledPublishTime));
+    }
+
+    const finishRes = await requestJson({
+      method: 'POST',
+      url: endpoint,
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: finishForm.toString(),
+      logLabel: 'POST /{page-id}/videos (finish)',
+      signal,
+    });
+
+    return {
+      ...finishRes,
+      id: finishRes?.video_id || startRes?.video_id || finishRes?.id || String(uploadSessionId),
+    };
+  }
+
+  /**
+   * Hủy / xóa node trên Meta Graph API (`DELETE /{node-id}`).
+   * Dùng cho hủy bài `scheduled_on_fb` (`DELETE /{fb_post_id}`).
+   */
+  async function deleteNode({ nodeId, pageAccessToken, signal = undefined }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(nodeId))}`);
+    url.searchParams.set('appsecret_proof', proof);
+
+    return requestJson({
+      method: 'DELETE',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'DELETE /{fb-post-id}',
+      signal,
     });
   }
 
@@ -472,6 +758,10 @@ export function createGraphClient({
     getMe,
     listAllManagedPages,
     publishFeedPost,
+    publishPhotoPost,
+    uploadUnpublishedPhoto,
+    publishVideoResumable,
+    deleteNode,
     listPublishedPosts,
     listScheduledPosts,
   };

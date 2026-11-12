@@ -34,6 +34,7 @@ export function createApp({
   sessionResolver = null,
   graphClient = null,
   fetchImpl = undefined,
+  dnsLookup = undefined,
 }) {
   const app = express();
   app.disable('x-powered-by');
@@ -154,12 +155,16 @@ export function createApp({
     config,
     dbPool,
     sessionResolver: resolvedSessionResolver,
+    fetchImpl,
+    dnsLookup,
   });
   const bulkModule = createBulkRouter({
     config,
     dbPool,
     queueAdapter,
     sessionResolver: resolvedSessionResolver,
+    graphClient,
+    fetchImpl,
   });
   const insightsModule = createInsightsRouter({
     config,

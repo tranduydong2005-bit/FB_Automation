@@ -142,6 +142,15 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       await workerQueue.stop();
     }
     if (pool) {
+      await pool.query(
+        `DELETE FROM media_assets WHERE uploaded_by = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'`,
+      );
+      await pool.query(
+        `DELETE FROM audit_logs WHERE user_id = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'`,
+      );
+      await pool.query(
+        `DELETE FROM users WHERE id = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'`,
+      );
       await pool.query(`DROP SCHEMA IF EXISTS ${TEST_BOSS_SCHEMA} CASCADE`);
       await pool.end();
     }
@@ -242,7 +251,12 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
     assert.equal(bigImgRes.status, 413);
     assert.equal((await bigImgRes.json()).error.code, 'MEDIA_FILE_TOO_LARGE');
 
-    // 3f. Upload video MP4 cùng kích thước >1024B (<4096B MAX_VIDEO_SIZE_BYTES) -> vượt qua multer & magic-bytes check (tới khung handler 501) và tự dọn file tạm
+    // 3f. Upload video MP4 cùng kích thước >1024B (<4096B MAX_VIDEO_SIZE_BYTES) -> vượt qua multer & magic-bytes check, lưu media thành công (201) và tự dọn file tạm
+    await pool.query(
+      `INSERT INTO users (id, email, password_hash, full_name, role)
+       VALUES ('bbbbbbbb-cccc-4ddd-8eee-ffffffffffff', 'admin-skeleton-test@example.com', 'not-used', 'Skeleton Admin', 'admin')
+       ON CONFLICT (id) DO NOTHING`,
+    );
     const mp4Sig = Buffer.concat([
       Buffer.from([0x00, 0x00, 0x00, 0x18]),
       Buffer.from('ftypisom', 'ascii'),
@@ -255,7 +269,7 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       headers: { Authorization: `Bearer ${adminToken}` },
       body: videoForm,
     });
-    assert.equal(videoRes.status, 501);
+    assert.equal(videoRes.status, 201);
 
     // Xác minh thư mục tạm diskStorage sạch bóng sau mọi lỗi / kết thúc request
     const leftoverFiles = await fs.promises.readdir(getMediaTempDir(config));
@@ -280,14 +294,16 @@ describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trư�
       headers: { 'Content-Type': 'application/json' },
       body: bigPayload,
     });
-    assert.equal(bulkRes.status, 501, 'bulk-posts phải chấp nhận payload > 256kb (tới 4mb)');
+    assert.equal(bulkRes.status, 401, 'bulk-posts phải chấp nhận payload > 256kb (vượt qua 413 và tới requireAuth)');
+    assert.equal((await bulkRes.json()).error.code, 'UNAUTHORIZED');
 
     const recurringRes = await fetch(`${baseUrl}/api/v1/recurring-schedules`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: bigPayload,
     });
-    assert.equal(recurringRes.status, 501, 'recurring-schedules phải chấp nhận payload > 256kb (tới 4mb)');
+    assert.equal(recurringRes.status, 401, 'recurring-schedules phải chấp nhận payload > 256kb (vượt qua 413 và tới requireAuth)');
+    assert.equal((await recurringRes.json()).error.code, 'UNAUTHORIZED');
   });
 
   it('5. IP Rate Limiter đặt TRƯỚC Auth: chặn các request chưa xác thực / quét endpoint bằng 429 RATE_LIMITED + Retry-After', async () => {

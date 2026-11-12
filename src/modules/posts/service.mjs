@@ -8,26 +8,46 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { writeAuditLog, extractClientIp, extractSafeUserAgent } from '../../common/audit.mjs';
+import { decryptToken } from '../../common/crypto.mjs';
 import { AppError, computeEffectiveDryRun } from '../../common/errors.mjs';
 import {
   computeTargetIdempotencyKey,
   runWithIdempotency,
 } from '../../common/idempotency.mjs';
+import { redactString } from '../../common/logger.mjs';
 import { withTransaction } from '../../infra/db.mjs';
-import { reconcileTargetsForPage } from './worker.mjs';
+import { GraphApiError } from '../../infra/graph-client.mjs';
+import { QUEUE_NAMES } from '../../infra/queue.mjs';
+import {
+  classifyGraphError,
+  reconcileTargetsForPage,
+  syncMasterPostStatus,
+} from './worker.mjs';
 
-const TEMPLATE_PLACEHOLDER_RE = /\{\{([a-zA-Z0-9_]{1,32})\}\}/g;
+const TEMPLATE_PLACEHOLDER_RE = /\{\{([a-zA-Z0-9_]{1,32})\}\}|\{([a-zA-Z0-9_]{1,32})\}/g;
+
+export function buildTemplateVarsForPage(page) {
+  return {
+    ...(page?.page_name ? { page_name: page.page_name } : {}),
+    ...(page?.template_variables && typeof page.template_variables === 'object'
+      ? page.template_variables
+      : {}),
+  };
+}
 
 /**
- * Thay thế biến template `{{key}}` bằng `fb_pages.template_variables`.
+ * Thay thế biến template `{{key}}` hoặc `{key}` bằng `page_name` & `fb_pages.template_variables`.
  */
 export function renderTemplateMessage(rawMessage, templateVariables = {}) {
   const source = typeof rawMessage === 'string' ? rawMessage : '';
   const vars = templateVariables && typeof templateVariables === 'object' ? templateVariables : {};
   return source
-    .replace(TEMPLATE_PLACEHOLDER_RE, (fullMatch, key) => {
-      if (Object.hasOwn(vars, key) && vars[key] !== undefined && vars[key] !== null) {
+    .replace(TEMPLATE_PLACEHOLDER_RE, (fullMatch, doubleKey, singleKey) => {
+      const key = doubleKey || singleKey;
+      if (key && Object.hasOwn(vars, key) && vars[key] !== undefined && vars[key] !== null) {
         return String(vars[key]);
       }
       return fullMatch;
@@ -195,7 +215,7 @@ export function serializePost(postRow, targets = [], mediaAssetIds = []) {
   };
 }
 
-function encodeCursor({ created_at, id }) {
+export function encodeCursor({ created_at, id }) {
   return Buffer.from(
     JSON.stringify({
       created_at: new Date(created_at).toISOString(),
@@ -205,7 +225,7 @@ function encodeCursor({ created_at, id }) {
   ).toString('base64url');
 }
 
-function decodeCursor(token) {
+export function decodeCursor(token) {
   return JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
 }
 
@@ -218,7 +238,7 @@ async function fetchPermittedPageIds(queryable, user) {
   return new Set(res.rows.map((r) => r.page_id));
 }
 
-async function loadPagesAndVerifyPermission(client, user, pageIds, permissionCol) {
+export async function loadPagesAndVerifyPermission(client, user, pageIds, permissionCol) {
   const uniqueIds = [...new Set(pageIds)];
   if (uniqueIds.length === 0) return new Map();
 
@@ -259,7 +279,7 @@ async function loadPagesAndVerifyPermission(client, user, pageIds, permissionCol
   return pageMap;
 }
 
-async function validateMediaAssetsIfAny(client, user, postType, mediaAssetIds) {
+export async function validateMediaAssetsIfAny(client, user, postType, mediaAssetIds) {
   if (!mediaAssetIds || mediaAssetIds.length === 0) return;
 
   const expectedMediaType = postType === 'video' ? 'video' : 'image';
@@ -295,7 +315,7 @@ async function validateMediaAssetsIfAny(client, user, postType, mediaAssetIds) {
  * Khóa advisory theo `(page_id, content_hash)` và từ chối nếu đã đăng/đang xếp hàng thật trong `dedup_window_hours`.
  * Luôn bỏ qua các dòng `is_dry_run = TRUE`.
  */
-async function assertContentNotDuplicateForRealPage(
+export async function assertContentNotDuplicateForRealPage(
   client,
   { pageId, contentHash, dedupWindowHours, excludePostId = null }
 ) {
@@ -332,7 +352,7 @@ async function assertContentNotDuplicateForRealPage(
   }
 }
 
-async function assertPagesPublishableForReal(client, pageIds) {
+export async function assertPagesPublishableForReal(client, pageIds) {
   const uniqueIds = [...new Set(pageIds)];
   const res = await client.query(
     `SELECT id, status, token_status, is_auto_post_enabled, pause_reason, tasks, encrypted_page_token
@@ -375,7 +395,7 @@ async function assertPagesPublishableForReal(client, pageIds) {
   }
 }
 
-async function fetchPostWithDetails(queryable, postId, { user, includeDryRun = true }) {
+export async function fetchPostWithDetails(queryable, postId, { user, includeDryRun = true }) {
   const postRes = await queryable.query(`SELECT * FROM posts WHERE id = $1`, [postId]);
   if (postRes.rowCount === 0) return null;
   const postRow = postRes.rows[0];
@@ -496,7 +516,7 @@ export async function createPost({ dbPool, config, req, body, rawIdempotencyKey 
         for (const t of body.targets) {
           const page = pageMap.get(t.page_id);
           const rawMessage = t.variant_message ?? body.base_message ?? '';
-          const renderedMessage = renderTemplateMessage(rawMessage, page.template_variables);
+          const renderedMessage = renderTemplateMessage(rawMessage, buildTemplateVarsForPage(page));
           const contentHash = computeContentHash({
             postType: body.post_type,
             renderedMessage,
@@ -864,7 +884,7 @@ export async function updatePostForUser({ dbPool, config, req, postId, patch }) 
         const page = pageMap.get(t.page_id);
         const renderedMessage = renderTemplateMessage(
           t.variant_message ?? merged.baseMessage,
-          page.template_variables
+          buildTemplateVarsForPage(page)
         );
         const contentHash = computeContentHash({
           postType: merged.postType,
@@ -909,7 +929,7 @@ export async function updatePostForUser({ dbPool, config, req, postId, patch }) 
         if (existingTarget.status !== 'draft' && existingTarget.status !== 'scheduled') continue;
         const renderedMessage = renderTemplateMessage(
           existingTarget.variant_message ?? merged.baseMessage,
-          existingTarget.template_variables
+          buildTemplateVarsForPage(existingTarget)
         );
         const contentHash = computeContentHash({
           postType: merged.postType,
@@ -1102,13 +1122,12 @@ export async function publishPostNow({
           throw new AppError(403, 'POST_ACCESS_DENIED', 'Bạn chỉ được xuất bản bài đăng do chính mình tạo');
         }
 
-        if (post.post_type !== 'text' && post.post_type !== 'link') {
-          throw new AppError(
-            501,
-            'MEDIA_PUBLISH_NOT_IMPLEMENTED',
-            `Đăng bài loại ${post.post_type} sẽ hỗ trợ ở Đợt 3 sau khi có module media`
-          );
-        }
+        const mediaRes = await client.query(
+          `SELECT media_asset_id FROM post_media WHERE post_id = $1 ORDER BY sort_order ASC`,
+          [postId]
+        );
+        const mediaIds = mediaRes.rows.map((r) => r.media_asset_id);
+        await validateMediaAssetsIfAny(client, req.user, post.post_type, mediaIds);
 
         const targetsRes = await client.query(
           `SELECT pt.*, fp.fb_page_id, fp.page_name, fp.template_variables
@@ -1122,12 +1141,6 @@ export async function publishPostNow({
         if (targetsRes.rowCount === 0) {
           throw new AppError(400, 'POST_HAS_NO_TARGETS', 'Bài đăng chưa có Page đích nào để xuất bản');
         }
-
-        const mediaRes = await client.query(
-          `SELECT media_asset_id FROM post_media WHERE post_id = $1 ORDER BY sort_order ASC`,
-          [postId]
-        );
-        const mediaIds = mediaRes.rows.map((r) => r.media_asset_id);
 
         const allPageIds = [...new Set(targetsRes.rows.map((t) => t.page_id))];
         await loadPagesAndVerifyPermission(client, req.user, allPageIds, 'can_publish_now');
@@ -1211,7 +1224,7 @@ export async function publishPostNow({
               // QUY TẮC MỘT CHIỀU: dry-run đã chạy -> giữ nguyên bản ghi dry-run cũ, TẠO BẢN GHI MỚI is_dry_run = FALSE
               const renderedMessage = renderTemplateMessage(
                 dryRow.variant_message ?? post.base_message ?? '',
-                dryRow.template_variables
+                buildTemplateVarsForPage(dryRow)
               );
               const contentHash = computeContentHash({
                 postType: post.post_type,
@@ -1272,7 +1285,7 @@ export async function publishPostNow({
               const baseRef = realRow;
               const renderedMessage = renderTemplateMessage(
                 baseRef.variant_message ?? post.base_message ?? '',
-                baseRef.template_variables
+                buildTemplateVarsForPage(baseRef)
               );
               const contentHash = computeContentHash({
                 postType: post.post_type,
@@ -1537,4 +1550,1062 @@ export async function retryPostTarget({
   });
 
   return outcome;
+}
+
+/**
+ * Mở rộng `target_page_ids` + `target_group_ids`, kiểm tra giới hạn `maxTargetPages`
+ * và (với `sub_user`) bảo đảm có quyền trên 100% thành viên của từng nhóm.
+ */
+export async function expandTargetPagesWithGroups(
+  client,
+  user,
+  targetPageIds = [],
+  targetGroupIds = [],
+  maxTargetPages = 50
+) {
+  const uniqueGroups = [...new Set(targetGroupIds)];
+  const groupMemberPageIds = [];
+
+  if (uniqueGroups.length > 0) {
+    const groupsRes = await client.query(
+      `SELECT id, name FROM page_groups WHERE id = ANY($1::uuid[])`,
+      [uniqueGroups]
+    );
+    const foundGroups = new Set(groupsRes.rows.map((g) => g.id));
+    const missingGroups = uniqueGroups.filter((id) => !foundGroups.has(id));
+    if (missingGroups.length > 0) {
+      throw new AppError(
+        404,
+        'RESOURCE_NOT_FOUND',
+        `Không tìm thấy nhóm Page: ${missingGroups.join(', ')}`,
+        { missing_group_ids: missingGroups }
+      );
+    }
+
+    const memRes = await client.query(
+      `SELECT group_id, page_id
+       FROM page_group_members
+       WHERE group_id = ANY($1::uuid[])
+       ORDER BY group_id ASC, page_id ASC`,
+      [uniqueGroups]
+    );
+    const membersByGroup = new Map();
+    for (const row of memRes.rows) {
+      if (!membersByGroup.has(row.group_id)) membersByGroup.set(row.group_id, []);
+      membersByGroup.get(row.group_id).push(row.page_id);
+      groupMemberPageIds.push(row.page_id);
+    }
+
+    if (user.role !== 'admin') {
+      const allMemberIds = [...new Set(groupMemberPageIds)];
+      const permSet = new Set();
+      if (allMemberIds.length > 0) {
+        const pRes = await client.query(
+          `SELECT page_id FROM user_page_permissions
+           WHERE user_id = $1 AND page_id = ANY($2::uuid[])`,
+          [user.id, allMemberIds]
+        );
+        for (const r of pRes.rows) permSet.add(r.page_id);
+      }
+
+      for (const gid of uniqueGroups) {
+        const members = membersByGroup.get(gid) || [];
+        if (members.length === 0 || members.some((pid) => !permSet.has(pid))) {
+          throw new AppError(
+            403,
+            'PAGE_ACCESS_DENIED',
+            `Tài khoản không có đủ quyền trên toàn bộ Page thuộc nhóm ${gid}`,
+            { denied_group_id: gid }
+          );
+        }
+      }
+    }
+  }
+
+  const mergedPageIds = [...new Set([...targetPageIds, ...groupMemberPageIds])];
+  if (mergedPageIds.length === 0) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Danh sách Page đích sau khi mở rộng nhóm đang rỗng'
+    );
+  }
+  if (mergedPageIds.length > maxTargetPages) {
+    throw new AppError(
+      400,
+      'BULK_PAGE_LIMIT_EXCEEDED',
+      `Tổng số Page đích (${mergedPageIds.length}) vượt quá giới hạn tối đa ${maxTargetPages} Page/request`,
+      { page_count: mergedPageIds.length, limit: maxTargetPages }
+    );
+  }
+
+  return mergedPageIds;
+}
+
+/**
+ * Kiểm tra quota ngày (`Asia/Ho_Chi_Minh`) của Page cho ngày đích khi đặt lịch `fb_native` thật.
+ */
+export async function assertPageQuotaForScheduledDate(client, page, scheduledFor) {
+  const quotaRes = await client.query(
+    `SELECT COUNT(*)::int AS used_count
+     FROM post_targets
+     WHERE page_id = $1
+       AND is_dry_run = FALSE
+       AND (
+         (status = 'published' AND (published_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = ($2::timestamptz AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)
+         OR (status = 'publishing' AND ($2::timestamptz AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)
+         OR (status = 'scheduled_on_fb' AND fb_scheduled_publish_time IS NOT NULL AND (to_timestamp(fb_scheduled_publish_time) AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = ($2::timestamptz AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)
+       )`,
+    [page.id, scheduledFor]
+  );
+  const used = Number(quotaRes.rows[0]?.used_count || 0);
+  if (used >= Number(page.max_posts_per_day || 0)) {
+    throw new AppError(
+      409,
+      'PAGE_DAILY_QUOTA_EXCEEDED',
+      `Page "${page.page_name}" đã đạt giới hạn ${page.max_posts_per_day} bài/ngày tại ngày hẹn giờ`,
+      { page_id: page.id, used_on_date: used, max_posts_per_day: page.max_posts_per_day }
+    );
+  }
+}
+
+/**
+ * Chuẩn bị input media an toàn trên đĩa/URL cho việc gọi Meta Graph API (`fb_native`).
+ */
+function resolvePostMediaForGraph(config, asset) {
+  if (asset.storage_path) {
+    const baseDir = path.resolve(config.MEDIA_STORAGE_DIR);
+    const absPath = path.resolve(baseDir, asset.storage_path);
+    if (!absPath.startsWith(`${baseDir}${path.sep}`)) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'storage_path không hợp lệ');
+    }
+    if (fs.existsSync(absPath)) {
+      return {
+        localPath: absPath,
+        filename: path.basename(absPath),
+        mimeType: asset.mime_type,
+        fileSize: fs.statSync(absPath).size,
+        remoteUrl: asset.remote_url || null,
+      };
+    }
+  }
+  if (asset.remote_url) {
+    return {
+      localPath: null,
+      filename: 'remote-media',
+      mimeType: asset.mime_type,
+      fileSize: asset.file_size_bytes ? Number(asset.file_size_bytes) : null,
+      remoteUrl: asset.remote_url,
+    };
+  }
+  throw new AppError(400, 'MEDIA_FILE_MISSING', `Không tìm thấy file cho media asset ${asset.id}`);
+}
+
+/**
+ * Gọi Meta Graph API hẹn giờ native (`published=false, scheduled_publish_time`).
+ * Cần đối chiếu tài liệu Meta về `scheduled_publish_time` đối với từng loại bài `photo`/`multi_photo`/`video`.
+ */
+export async function publishFbNativeToGraph({
+  graphClient,
+  config,
+  page,
+  post,
+  mediaAssets = [],
+  renderedMessage,
+  unixSec,
+}) {
+  const pageAccessToken = decryptToken(
+    {
+      ciphertext: page.encrypted_page_token,
+      keyId: page.encryption_key_id,
+      iv: page.encryption_iv,
+      authTag: page.encryption_auth_tag,
+    },
+    config.ENCRYPTION_KEYS_JSON
+  );
+
+  if (post.post_type === 'text' || post.post_type === 'link') {
+    const res = await graphClient.publishFeedPost({
+      fbPageId: page.fb_page_id,
+      pageAccessToken,
+      message: renderedMessage,
+      link: post.post_type === 'link' ? post.link_url : undefined,
+      published: false,
+      scheduledPublishTime: unixSec,
+    });
+    return { fbPostId: res?.id ? String(res.id) : null, raw: res };
+  }
+
+  if (post.post_type === 'photo') {
+    const mediaInput = resolvePostMediaForGraph(config, mediaAssets[0]);
+    const res = await graphClient.publishPhotoPost({
+      fbPageId: page.fb_page_id,
+      pageAccessToken,
+      caption: renderedMessage || undefined,
+      imagePath: mediaInput.localPath || undefined,
+      imageUrl: mediaInput.localPath ? undefined : mediaInput.remoteUrl,
+      filename: mediaInput.filename,
+      mimeType: mediaInput.mimeType,
+      published: false,
+      scheduledPublishTime: unixSec,
+    });
+    return {
+      fbPostId: res?.post_id ? String(res.post_id) : res?.id ? String(res.id) : null,
+      raw: res,
+    };
+  }
+
+  if (post.post_type === 'multi_photo') {
+    const uploadedIds = [];
+    for (const asset of mediaAssets) {
+      const mediaInput = resolvePostMediaForGraph(config, asset);
+      const up = await graphClient.uploadUnpublishedPhoto({
+        fbPageId: page.fb_page_id,
+        pageAccessToken,
+        imagePath: mediaInput.localPath || undefined,
+        imageUrl: mediaInput.localPath ? undefined : mediaInput.remoteUrl,
+        filename: mediaInput.filename,
+        mimeType: mediaInput.mimeType,
+      });
+      if (!up?.id) {
+        throw new GraphApiError({
+          statusCode: 502,
+          code: 'GRAPH_API_INVALID_RESPONSE',
+          message: 'Meta Graph API không trả về id ảnh tạm khi hẹn giờ multi_photo',
+        });
+      }
+      uploadedIds.push(String(up.id));
+    }
+    const res = await graphClient.publishFeedPost({
+      fbPageId: page.fb_page_id,
+      pageAccessToken,
+      message: renderedMessage || undefined,
+      attachedMediaIds: uploadedIds,
+      published: false,
+      scheduledPublishTime: unixSec,
+    });
+    return { fbPostId: res?.id ? String(res.id) : null, raw: res, uploadedIds };
+  }
+
+  if (post.post_type === 'video') {
+    const mediaInput = resolvePostMediaForGraph(config, mediaAssets[0]);
+    const res = await graphClient.publishVideoResumable({
+      fbPageId: page.fb_page_id,
+      pageAccessToken,
+      videoPath: mediaInput.localPath || undefined,
+      videoUrl: mediaInput.localPath ? undefined : mediaInput.remoteUrl,
+      fileSize: mediaInput.fileSize ?? undefined,
+      title: post.title || undefined,
+      description: renderedMessage || undefined,
+      filename: mediaInput.filename,
+      mimeType: mediaInput.mimeType,
+      published: false,
+      scheduledPublishTime: unixSec,
+    });
+    return { fbPostId: res?.id ? String(res.id) : null, raw: res };
+  }
+
+  throw new AppError(400, 'VALIDATION_ERROR', `post_type không được hỗ trợ: ${post.post_type}`);
+}
+
+/**
+ * Áp dụng quy tắc `is_dry_run` một chiều cho một Page thuộc bài đăng khi chuẩn bị schedule / publish.
+ */
+async function resolveOrInsertScheduleTargetRow(
+  client,
+  {
+    post,
+    pageId,
+    pageTargets,
+    effectiveDryRun,
+    scheduleMode,
+    scheduledFor,
+    unixSec,
+    targetStatus,
+    dryRunPayload,
+    mediaIds,
+    userId,
+    keyHash,
+  }
+) {
+  const realRow = pageTargets.find((t) => t.is_dry_run === false);
+  const dryRow = pageTargets.find((t) => t.is_dry_run === true);
+
+  if (!effectiveDryRun) {
+    if (realRow) {
+      if (['published', 'publishing', 'scheduled_on_fb'].includes(realRow.status)) {
+        throw new AppError(
+          409,
+          'TARGET_ALREADY_PUBLISHED',
+          `Page ${pageId} của bài đăng này đã xuất bản hoặc đang hẹn lịch`
+        );
+      }
+      await assertContentNotDuplicateForRealPage(client, {
+        pageId,
+        contentHash: realRow.content_hash,
+        dedupWindowHours: post.dedup_window_hours,
+        excludePostId: post.id,
+      });
+      const updRes = await client.query(
+        `UPDATE post_targets
+         SET status = $2,
+             schedule_mode = $3,
+             scheduled_for = $4,
+             fb_scheduled_publish_time = $5,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [realRow.id, targetStatus, scheduleMode, scheduledFor, unixSec]
+      );
+      return updRes.rows[0];
+    }
+
+    if (dryRow && dryRow.status === 'draft') {
+      await assertContentNotDuplicateForRealPage(client, {
+        pageId,
+        contentHash: dryRow.content_hash,
+        dedupWindowHours: post.dedup_window_hours,
+        excludePostId: post.id,
+      });
+      const updRes = await client.query(
+        `UPDATE post_targets
+         SET is_dry_run = FALSE,
+             status = $2,
+             schedule_mode = $3,
+             scheduled_for = $4,
+             fb_scheduled_publish_time = $5,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [dryRow.id, targetStatus, scheduleMode, scheduledFor, unixSec]
+      );
+      return updRes.rows[0];
+    }
+
+    const renderedMessage = renderTemplateMessage(
+      dryRow.variant_message ?? post.base_message ?? '',
+      buildTemplateVarsForPage(dryRow)
+    );
+    const contentHash = computeContentHash({
+      postType: post.post_type,
+      renderedMessage,
+      linkUrl: post.link_url ?? null,
+      mediaAssetIds: mediaIds,
+    });
+    await assertContentNotDuplicateForRealPage(client, {
+      pageId,
+      contentHash,
+      dedupWindowHours: post.dedup_window_hours,
+      excludePostId: post.id,
+    });
+    const targetIdemKey = computeTargetIdempotencyKey(userId, keyHash, pageId);
+    const insRes = await client.query(
+      `INSERT INTO post_targets (
+         post_id, page_id, variant_message, rendered_message, content_hash,
+         schedule_mode, scheduled_for, fb_scheduled_publish_time, status, idempotency_key, is_dry_run
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE)
+       RETURNING *`,
+      [
+        post.id,
+        pageId,
+        dryRow.variant_message ?? null,
+        renderedMessage,
+        contentHash,
+        scheduleMode,
+        scheduledFor,
+        unixSec,
+        targetStatus,
+        targetIdemKey,
+      ]
+    );
+    return insRes.rows[0];
+  }
+
+  // effectiveDryRun === true
+  if (dryRow) {
+    if (dryRow.status === 'published' || dryRow.status === 'publishing') {
+      throw new AppError(
+        409,
+        'TARGET_ALREADY_PUBLISHED',
+        `Bản ghi dry-run cho Page ${pageId} đã hoàn thành hoặc đang chạy`
+      );
+    }
+    const updRes = await client.query(
+      `UPDATE post_targets
+       SET status = $2,
+           schedule_mode = $3,
+           scheduled_for = $4,
+           fb_scheduled_publish_time = $5,
+           dry_run_payload = COALESCE($6::jsonb, dry_run_payload),
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        dryRow.id,
+        targetStatus,
+        scheduleMode,
+        scheduledFor,
+        unixSec,
+        dryRunPayload ? JSON.stringify(dryRunPayload) : null,
+      ]
+    );
+    return updRes.rows[0];
+  }
+
+  const baseRef = realRow;
+  const renderedMessage = renderTemplateMessage(
+    baseRef.variant_message ?? post.base_message ?? '',
+    buildTemplateVarsForPage(baseRef)
+  );
+  const contentHash = computeContentHash({
+    postType: post.post_type,
+    renderedMessage,
+    linkUrl: post.link_url ?? null,
+    mediaAssetIds: mediaIds,
+  });
+  const targetIdemKey = computeTargetIdempotencyKey(userId, keyHash, pageId);
+  const insRes = await client.query(
+    `INSERT INTO post_targets (
+       post_id, page_id, variant_message, rendered_message, content_hash,
+       schedule_mode, scheduled_for, fb_scheduled_publish_time, status, idempotency_key,
+       is_dry_run, dry_run_payload
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, $11::jsonb)
+     RETURNING *`,
+    [
+      post.id,
+      pageId,
+      baseRef.variant_message ?? null,
+      renderedMessage,
+      contentHash,
+      scheduleMode,
+      scheduledFor,
+      unixSec,
+      targetStatus,
+      targetIdemKey,
+      dryRunPayload ? JSON.stringify(dryRunPayload) : null,
+    ]
+  );
+  return insRes.rows[0];
+}
+
+/**
+ * M4.1: POST /api/v1/posts/:postId/schedule (`internal` hoặc `fb_native`).
+ */
+export async function schedulePost({
+  dbPool,
+  config,
+  queueAdapter,
+  graphClient,
+  req,
+  postId,
+  body,
+  rawIdempotencyKey,
+}) {
+  if (body.schedule_mode === 'internal' && !queueAdapter) {
+    throw new AppError(503, 'QUEUE_UNAVAILABLE', 'Hàng đợi pg-boss chưa sẵn sàng để hẹn giờ bài đăng');
+  }
+
+  const effectiveDryRun = computeEffectiveDryRun(config.DRY_RUN, body.dry_run);
+  if (body.schedule_mode === 'fb_native' && !effectiveDryRun && !graphClient) {
+    throw new AppError(503, 'GRAPH_CLIENT_UNAVAILABLE', 'Graph API client chưa sẵn sàng để hẹn lịch fb_native');
+  }
+
+  const endpoint = `POST /api/v1/posts/${postId}/schedule`;
+  const result = await runWithIdempotency({
+    dbPool,
+    userId: req.user.id,
+    endpoint,
+    rawKey: rawIdempotencyKey,
+    requestPayload: {
+      post_id: postId,
+      schedule_mode: body.schedule_mode,
+      scheduled_at: body.scheduled_at,
+      timezone: body.timezone,
+      stagger_delay_sec: body.stagger_delay_sec,
+      jitter_max_sec: body.jitter_max_sec,
+      effective_dry_run: effectiveDryRun,
+    },
+    onReplay: async ({ existing }) => {
+      const userCheck = await dbPool.query(
+        `SELECT id, role, is_active FROM users WHERE id = $1`,
+        [req.user.id]
+      );
+      if (userCheck.rowCount === 0 || !userCheck.rows[0].is_active) {
+        throw new AppError(403, 'USER_DEACTIVATED', 'Tài khoản đã bị vô hiệu hóa');
+      }
+      const summary = existing.response_body || {};
+      const pageIdsToVerify = Array.isArray(summary.page_ids) ? summary.page_ids : [];
+      if (userCheck.rows[0].role !== 'admin' && pageIdsToVerify.length > 0) {
+        await loadPagesAndVerifyPermission(dbPool, req.user, pageIdsToVerify, 'can_schedule_post');
+      }
+      const freshPost = await fetchPostWithDetails(dbPool, postId, {
+        user: req.user,
+        includeDryRun: true,
+      });
+      if (!freshPost) {
+        throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Bài đăng không còn tồn tại');
+      }
+      return {
+        post: freshPost,
+        scheduled_target_ids: summary.target_ids || [],
+      };
+    },
+    execute: async ({ keyHash, saveResponseInTx }) => {
+      const preparedState = await withTransaction(dbPool, async (client, txDb) => {
+        const postRes = await client.query(`SELECT * FROM posts WHERE id = $1 FOR UPDATE`, [postId]);
+        if (postRes.rowCount === 0) {
+          throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy bài đăng để hẹn giờ');
+        }
+        const post = postRes.rows[0];
+        if (req.user.role !== 'admin' && post.author_id !== req.user.id) {
+          throw new AppError(403, 'POST_ACCESS_DENIED', 'Bạn chỉ được hẹn giờ bài đăng do chính mình tạo');
+        }
+
+        const targetsRes = await client.query(
+          `SELECT pt.*, fp.fb_page_id, fp.page_name, fp.template_variables
+           FROM post_targets pt
+           JOIN fb_pages fp ON fp.id = pt.page_id
+           WHERE pt.post_id = $1
+           ORDER BY pt.created_at ASC, pt.id ASC
+           FOR UPDATE OF pt`,
+          [postId]
+        );
+        if (targetsRes.rowCount === 0) {
+          throw new AppError(400, 'POST_HAS_NO_TARGETS', 'Bài đăng chưa có Page đích nào để hẹn giờ');
+        }
+
+        const mediaRes = await client.query(
+          `SELECT pm.media_asset_id, ma.source_type, ma.media_type, ma.mime_type,
+                  ma.file_size_bytes, ma.storage_path, ma.remote_url
+           FROM post_media pm
+           INNER JOIN media_assets ma ON ma.id = pm.media_asset_id
+           WHERE pm.post_id = $1
+           ORDER BY pm.sort_order ASC`,
+          [postId]
+        );
+        const mediaAssets = mediaRes.rows;
+        const mediaIds = mediaAssets.map((m) => m.media_asset_id);
+        await validateMediaAssetsIfAny(client, req.user, post.post_type, mediaIds);
+
+        const allPageIds = [...new Set(targetsRes.rows.map((t) => t.page_id))];
+        await loadPagesAndVerifyPermission(client, req.user, allPageIds, 'can_schedule_post');
+
+        if (!effectiveDryRun) {
+          await assertPagesPublishableForReal(client, allPageIds);
+        }
+
+        const lockedPagesRes = await client.query(
+          `SELECT * FROM fb_pages WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+          [allPageIds]
+        );
+        const fullPageMap = new Map(lockedPagesRes.rows.map((p) => [p.id, p]));
+
+        const targetsByPage = new Map();
+        for (const t of targetsRes.rows) {
+          if (!targetsByPage.has(t.page_id)) targetsByPage.set(t.page_id, []);
+          targetsByPage.get(t.page_id).push(t);
+        }
+
+        const baseMs = Date.parse(body.scheduled_at);
+        const nowMs = Date.now();
+        const fbMinMs = nowMs + 10 * 60 * 1000;
+        const fbMaxMs = nowMs + 30 * 24 * 60 * 60 * 1000;
+
+        const preparedItems = [];
+        let index = 0;
+
+        for (const [pageId, pageTargets] of targetsByPage.entries()) {
+          const jitterMs =
+            body.jitter_max_sec > 0
+              ? crypto.randomInt(0, body.jitter_max_sec * 1000 + 1)
+              : 0;
+          const scheduledFor = new Date(
+            baseMs + index * body.stagger_delay_sec * 1000 + jitterMs
+          );
+          index += 1;
+
+          if (body.schedule_mode === 'fb_native') {
+            if (scheduledFor.getTime() < fbMinMs || scheduledFor.getTime() > fbMaxMs) {
+              throw new AppError(
+                400,
+                'VALIDATION_ERROR',
+                'Với schedule_mode=fb_native, mọi mốc thời gian (gồm giãn cách + jitter) phải nằm trong khoảng 10 phút đến 30 ngày'
+              );
+            }
+          }
+
+          const page = fullPageMap.get(pageId);
+          const unixSec =
+            body.schedule_mode === 'fb_native'
+              ? Math.floor(scheduledFor.getTime() / 1000)
+              : null;
+
+          if (body.schedule_mode === 'fb_native' && !effectiveDryRun) {
+            await assertPageQuotaForScheduledDate(client, page, scheduledFor);
+          }
+
+          const targetStatus =
+            body.schedule_mode === 'fb_native' && effectiveDryRun
+              ? 'scheduled_on_fb'
+              : 'scheduled';
+
+          const baseRef = pageTargets[0];
+          const previewRendered = renderTemplateMessage(
+            baseRef.variant_message ?? post.base_message ?? '',
+            buildTemplateVarsForPage(page)
+          );
+          const dryRunPayload =
+            body.schedule_mode === 'fb_native' && effectiveDryRun
+              ? {
+                  simulated: true,
+                  schedule_mode: 'fb_native',
+                  fb_page_id: page.fb_page_id,
+                  page_name: page.page_name,
+                  post_type: post.post_type,
+                  message: previewRendered,
+                  link: post.link_url || null,
+                  fb_scheduled_publish_time: unixSec,
+                  evaluated_at: new Date().toISOString(),
+                }
+              : null;
+
+          const targetRow = await resolveOrInsertScheduleTargetRow(client, {
+            post,
+            pageId,
+            pageTargets,
+            effectiveDryRun,
+            scheduleMode: body.schedule_mode,
+            scheduledFor,
+            unixSec,
+            targetStatus,
+            dryRunPayload,
+            mediaIds,
+            userId: req.user.id,
+            keyHash,
+          });
+
+          if (body.schedule_mode === 'internal') {
+            const jobId = await queueAdapter.enqueueNewPostTarget(
+              targetRow.id,
+              { dryRun: Boolean(targetRow.is_dry_run) },
+              { scheduledFor, txDb }
+            );
+            await client.query(
+              `UPDATE post_targets SET queue_job_id = $2, updated_at = NOW() WHERE id = $1`,
+              [targetRow.id, String(jobId)]
+            );
+          }
+
+          preparedItems.push({ target: targetRow, page, scheduledFor, unixSec });
+        }
+
+        if (body.schedule_mode === 'internal' || effectiveDryRun) {
+          const targetIds = preparedItems.map((i) => i.target.id);
+          await client.query(
+            `UPDATE posts
+             SET status = 'scheduled',
+                 schedule_mode = $2,
+                 scheduled_at = $3,
+                 stagger_delay_sec = $4,
+                 jitter_max_sec = $5,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              postId,
+              body.schedule_mode,
+              new Date(body.scheduled_at),
+              body.stagger_delay_sec,
+              body.jitter_max_sec,
+            ]
+          );
+
+          await writeAuditLog(client, {
+            userId: req.user.id,
+            action: 'POST_SCHEDULED',
+            entityType: 'post',
+            entityId: postId,
+            ipAddress: extractClientIp(req),
+            userAgent: extractSafeUserAgent(req),
+            metadata: {
+              schedule_mode: body.schedule_mode,
+              scheduled_at: body.scheduled_at,
+              target_ids: targetIds,
+              is_dry_run: effectiveDryRun,
+            },
+          });
+
+          await saveResponseInTx(client, {
+            statusCode: 200,
+            summaryPayload: {
+              post_id: postId,
+              target_ids: targetIds,
+              page_ids: allPageIds,
+            },
+          });
+
+          const freshPost = await fetchPostWithDetails(client, postId, {
+            user: req.user,
+            includeDryRun: true,
+          });
+          return {
+            done: true,
+            statusCode: 200,
+            data: {
+              post: freshPost,
+              scheduled_target_ids: targetIds,
+            },
+          };
+        }
+
+        return {
+          done: false,
+          post,
+          mediaAssets,
+          allPageIds,
+          preparedItems,
+        };
+      });
+
+      if (preparedState.done) {
+        return {
+          statusCode: preparedState.statusCode,
+          data: preparedState.data,
+        };
+      }
+
+      // Nhánh `fb_native` thật (effectiveDryRun = false): gọi Meta Graph API ngoài transaction DB
+      const { post, mediaAssets, allPageIds, preparedItems } = preparedState;
+      const succeededIds = [];
+      let firstGraphErr = null;
+
+      for (const item of preparedItems) {
+        try {
+          const graphRes = await publishFbNativeToGraph({
+            graphClient,
+            config,
+            page: item.page,
+            post,
+            mediaAssets,
+            renderedMessage: item.target.rendered_message,
+            unixSec: item.unixSec,
+          });
+
+          const fbPostId = graphRes.fbPostId;
+          if (!fbPostId) {
+            throw new GraphApiError({
+              statusCode: 502,
+              code: 'GRAPH_API_INVALID_RESPONSE',
+              message: 'Meta Graph API không trả về id bài hẹn lịch fb_native',
+            });
+          }
+
+          await dbPool.query(
+            `UPDATE post_targets
+             SET status = 'scheduled_on_fb',
+                 fb_post_id = $2,
+                 fb_scheduled_publish_time = $3,
+                 fb_unpublished_media_ids = COALESCE($4::jsonb, fb_unpublished_media_ids),
+                 last_error_code = NULL,
+                 last_error_subcode = NULL,
+                 last_error_category = NULL,
+                 last_error_message = NULL,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              item.target.id,
+              fbPostId,
+              item.unixSec,
+              Array.isArray(graphRes.uploadedIds) ? JSON.stringify(graphRes.uploadedIds) : null,
+            ]
+          );
+          succeededIds.push(item.target.id);
+        } catch (err) {
+          if (!firstGraphErr) firstGraphErr = err;
+          const classified = classifyGraphError(err, 1);
+          const safeErrMsg = redactString(String(err?.message || 'Graph API Error'), [
+            config.FB_APP_SECRET,
+          ]).slice(0, 1000);
+          await dbPool.query(
+            `UPDATE post_targets
+             SET status = 'failed',
+                 last_error_code = $2,
+                 last_error_subcode = $3,
+                 last_error_category = $4,
+                 last_error_message = $5,
+                 last_fbtrace_id = $6,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              item.target.id,
+              classified.fbCode,
+              classified.fbSubcode,
+              classified.category,
+              safeErrMsg,
+              classified.fbtraceId,
+            ]
+          );
+        }
+      }
+
+      const finalData = await withTransaction(dbPool, async (client) => {
+        await syncMasterPostStatus(client, postId);
+        await client.query(
+          `UPDATE posts
+           SET schedule_mode = 'fb_native',
+               scheduled_at = $2,
+               stagger_delay_sec = $3,
+               jitter_max_sec = $4,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [postId, new Date(body.scheduled_at), body.stagger_delay_sec, body.jitter_max_sec]
+        );
+
+        await writeAuditLog(client, {
+          userId: req.user.id,
+          action: 'POST_SCHEDULED',
+          entityType: 'post',
+          entityId: postId,
+          ipAddress: extractClientIp(req),
+          userAgent: extractSafeUserAgent(req),
+          metadata: {
+            schedule_mode: 'fb_native',
+            scheduled_at: body.scheduled_at,
+            target_ids: succeededIds,
+            is_dry_run: false,
+          },
+        });
+
+        if (succeededIds.length > 0) {
+          await saveResponseInTx(client, {
+            statusCode: 200,
+            summaryPayload: {
+              post_id: postId,
+              target_ids: succeededIds,
+              page_ids: allPageIds,
+            },
+          });
+        }
+
+        const freshPost = await fetchPostWithDetails(client, postId, {
+          user: req.user,
+          includeDryRun: true,
+        });
+        return {
+          post: freshPost,
+          scheduled_target_ids: succeededIds,
+        };
+      });
+
+      if (succeededIds.length === 0 && firstGraphErr) {
+        throw firstGraphErr;
+      }
+
+      return {
+        statusCode: 200,
+        data: finalData,
+      };
+    },
+  });
+
+  if (result.isError) {
+    result.error.idempotentReplayed = result.replayed;
+    throw result.error;
+  }
+
+  return result;
+}
+
+const CANCELLABLE_TARGET_STATUSES = new Set([
+  'draft',
+  'scheduled',
+  'failed_retryable',
+  'scheduled_on_fb',
+]);
+
+async function executeCancelTargets({
+  dbPool,
+  config,
+  queueAdapter,
+  graphClient,
+  req,
+  postId,
+  targetIdsFilter = null,
+}) {
+  // Thu thập thông tin các target cần hủy và xóa node trên Meta trước nếu `scheduled_on_fb` thật
+  const preCheck = await withTransaction(dbPool, async (client) => {
+    const postRes = await client.query(`SELECT * FROM posts WHERE id = $1 FOR UPDATE`, [postId]);
+    if (postRes.rowCount === 0) {
+      throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy bài đăng');
+    }
+    const post = postRes.rows[0];
+    if (req.user.role !== 'admin' && post.author_id !== req.user.id) {
+      throw new AppError(403, 'POST_ACCESS_DENIED', 'Bạn chỉ được hủy bài đăng do chính mình tạo');
+    }
+
+    const targetsRes = await client.query(
+      `SELECT pt.*, fp.fb_page_id, fp.encrypted_page_token, fp.encryption_key_id,
+              fp.encryption_iv, fp.encryption_auth_tag
+       FROM post_targets pt
+       INNER JOIN fb_pages fp ON fp.id = pt.page_id
+       WHERE pt.post_id = $1
+         AND ($2::uuid[] IS NULL OR pt.id = ANY($2::uuid[]))
+       FOR UPDATE OF pt`,
+      [postId, targetIdsFilter]
+    );
+    if (targetsRes.rowCount === 0) {
+      throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy Page đích thuộc bài đăng');
+    }
+
+    const pageIds = [...new Set(targetsRes.rows.map((t) => t.page_id))];
+    await loadPagesAndVerifyPermission(client, req.user, pageIds, 'can_schedule_post');
+
+    const cancellable = [];
+    for (const t of targetsRes.rows) {
+      if (t.status === 'publishing') {
+        if (targetIdsFilter) {
+          throw new AppError(409, 'TARGET_PUBLISHING_IN_PROGRESS', 'Target đang trong quá trình đăng, không thể hủy');
+        }
+        continue;
+      }
+      if (CANCELLABLE_TARGET_STATUSES.has(t.status)) {
+        cancellable.push(t);
+      } else if (targetIdsFilter && t.status === 'published') {
+        throw new AppError(409, 'TARGET_ALREADY_PUBLISHED', 'Bài đã đăng lên Facebook, không thể hủy qua cancel');
+      }
+    }
+
+    if (cancellable.length === 0 && !targetsRes.rows.every((t) => t.status === 'cancelled')) {
+      throw new AppError(409, 'NO_CANCELLABLE_TARGETS', 'Không có Page đích nào ở trạng thái có thể hủy');
+    }
+
+    return { cancellable };
+  });
+
+  // Gọi DELETE /{fb_post_id} cho các target `scheduled_on_fb` có đăng thật
+  for (const t of preCheck.cancellable) {
+    if (t.status === 'scheduled_on_fb' && t.is_dry_run === false && t.fb_post_id) {
+      if (!graphClient) {
+        throw new AppError(503, 'GRAPH_CLIENT_UNAVAILABLE', 'Graph API client chưa sẵn sàng để hủy bài trên Facebook');
+      }
+      const pageAccessToken = decryptToken(
+        {
+          ciphertext: t.encrypted_page_token,
+          keyId: t.encryption_key_id,
+          iv: t.encryption_iv,
+          authTag: t.encryption_auth_tag,
+        },
+        config.ENCRYPTION_KEYS_JSON
+      );
+      await graphClient.deleteNode({ nodeId: t.fb_post_id, pageAccessToken });
+    }
+  }
+
+  return withTransaction(dbPool, async (client, txDb) => {
+    const cancelledIds = [];
+    for (const t of preCheck.cancellable) {
+      if (t.queue_job_id && queueAdapter?.boss) {
+        try {
+          await queueAdapter.boss.cancel(QUEUE_NAMES.POST_PUBLISH_PAGE, t.queue_job_id, { db: txDb });
+        } catch {
+          // Bỏ qua nếu job đã hoàn tất hoặc không còn trên hàng đợi
+        }
+      }
+
+      const updRes = await client.query(
+        `UPDATE post_targets
+         SET status = 'cancelled',
+             updated_at = NOW()
+         WHERE id = $1
+           AND status IN ('draft', 'scheduled', 'failed_retryable', 'scheduled_on_fb')
+         RETURNING id`,
+        [t.id]
+      );
+      if (updRes.rowCount > 0) {
+        cancelledIds.push(t.id);
+      }
+    }
+
+    await syncMasterPostStatus(client, postId);
+
+    await writeAuditLog(client, {
+      userId: req.user.id,
+      action: targetIdsFilter ? 'POST_TARGET_CANCELLED' : 'POST_CANCELLED',
+      entityType: targetIdsFilter ? 'post_target' : 'post',
+      entityId: targetIdsFilter ? targetIdsFilter[0] : postId,
+      ipAddress: extractClientIp(req),
+      userAgent: extractSafeUserAgent(req),
+      metadata: {
+        post_id: postId,
+        cancelled_target_ids: cancelledIds,
+      },
+    });
+
+    const freshPost = await fetchPostWithDetails(client, postId, {
+      user: req.user,
+      includeDryRun: true,
+    });
+    return {
+      post: freshPost,
+      cancelled_target_ids: cancelledIds,
+    };
+  });
+}
+
+/**
+ * M4.2: POST /api/v1/posts/:postId/cancel
+ */
+export async function cancelPostTargets({
+  dbPool,
+  config,
+  queueAdapter,
+  graphClient,
+  req,
+  postId,
+}) {
+  return executeCancelTargets({
+    dbPool,
+    config,
+    queueAdapter,
+    graphClient,
+    req,
+    postId,
+    targetIdsFilter: null,
+  });
+}
+
+/**
+ * Hủy riêng 1 target (`POST /api/v1/post-targets/:targetId/cancel`).
+ */
+export async function cancelSinglePostTarget({
+  dbPool,
+  config,
+  queueAdapter,
+  graphClient,
+  req,
+  targetId,
+}) {
+  const findRes = await dbPool.query(
+    `SELECT post_id FROM post_targets WHERE id = $1 LIMIT 1`,
+    [targetId]
+  );
+  if (findRes.rowCount === 0) {
+    throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Không tìm thấy post_target');
+  }
+  const result = await executeCancelTargets({
+    dbPool,
+    config,
+    queueAdapter,
+    graphClient,
+    req,
+    postId: findRes.rows[0].post_id,
+    targetIdsFilter: [targetId],
+  });
+  const cancelledTarget = result.post?.targets?.find((t) => t.id === targetId) || null;
+  return {
+    post_target: cancelledTarget,
+    cancelled_target_ids: result.cancelled_target_ids,
+    post_status: result.post?.status || null,
+  };
 }

@@ -8,12 +8,16 @@
  * - Cron `stuck-publishing-reconcile` (5 phút/lần) & đối soát thủ công qua `/published_posts` / `/scheduled_posts`.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { writeAuditLog } from '../../common/audit.mjs';
 import { decryptToken } from '../../common/crypto.mjs';
+import { AppError } from '../../common/errors.mjs';
 import { logger, redactString } from '../../common/logger.mjs';
 import { withTransaction } from '../../infra/db.mjs';
 import { GraphApiError } from '../../infra/graph-client.mjs';
 import { markTargetNeedsReconcileOnTimeout, QUEUE_NAMES } from '../../infra/queue.mjs';
+import { runRecurringScheduleTickJob } from './recurring.mjs';
 
 export const VN_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
 const RETRY_BACKOFF_SECONDS = Object.freeze([60, 300, 900, 2700]); // 1m -> 5m -> 15m -> 45m
@@ -241,9 +245,15 @@ export async function syncMasterPostStatus(queryable, postId) {
   if (statuses.has('publishing')) {
     nextStatus = 'processing';
   } else if (statuses.has('scheduled') || statuses.has('failed_retryable')) {
-    nextStatus = statuses.has('published') || statuses.has('scheduled_on_fb')
+    nextStatus = statuses.has('published')
       ? 'processing'
       : 'scheduled';
+  } else if (
+    statuses.has('scheduled_on_fb') &&
+    !statuses.has('published') &&
+    !statuses.has('failed')
+  ) {
+    nextStatus = 'scheduled';
   } else if (
     scopeRows.every((r) => r.status === 'cancelled')
   ) {
@@ -598,6 +608,59 @@ export async function runStuckPublishingReconcileJob({
   };
 }
 
+function resolveMediaAbsolutePath(storageDir, relStoragePath) {
+  if (!relStoragePath || typeof relStoragePath !== 'string') {
+    return null;
+  }
+  const baseDir = path.resolve(storageDir);
+  const absPath = path.resolve(baseDir, relStoragePath);
+  if (!absPath.startsWith(`${baseDir}${path.sep}`)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'storage_path không hợp lệ (thoát khỏi MEDIA_STORAGE_DIR)');
+  }
+  return absPath;
+}
+
+async function resolveAssetInput(config, asset) {
+  if (asset.storage_path) {
+    const absPath = resolveMediaAbsolutePath(config.MEDIA_STORAGE_DIR, asset.storage_path);
+    try {
+      const stat = await fs.promises.stat(absPath);
+      return {
+        localPath: absPath,
+        fileSize: stat.size,
+        filename: path.basename(absPath),
+        mimeType: asset.mime_type,
+        remoteUrl: asset.remote_url || null,
+      };
+    } catch {
+      if (asset.source_type === 'remote_url' && asset.remote_url) {
+        return {
+          localPath: null,
+          fileSize: asset.file_size_bytes ? Number(asset.file_size_bytes) : null,
+          filename: 'remote-media',
+          mimeType: asset.mime_type,
+          remoteUrl: asset.remote_url,
+        };
+      }
+      throw new AppError(
+        400,
+        'MEDIA_FILE_MISSING',
+        `File media vật lý không tồn tại trên đĩa cho asset ${asset.id}`
+      );
+    }
+  }
+  if (asset.remote_url) {
+    return {
+      localPath: null,
+      fileSize: asset.file_size_bytes ? Number(asset.file_size_bytes) : null,
+      filename: 'remote-media',
+      mimeType: asset.mime_type,
+      remoteUrl: asset.remote_url,
+    };
+  }
+  throw new AppError(400, 'MEDIA_FILE_MISSING', `Media asset ${asset.id} thiếu cả storage_path lẫn remote_url`);
+}
+
 /**
  * Handler cho hàng đợi `post-publish-page` (`policy: 'exclusive'`, `retryLimit: 0`).
  */
@@ -616,7 +679,7 @@ export async function processPostPublishPageJob({
   }
 
   const initialRes = await dbPool.query(
-    `SELECT t.*, p.post_type, p.link_url
+    `SELECT t.*, p.post_type, p.link_url, p.title AS post_title
      FROM post_targets t
      INNER JOIN posts p ON p.id = t.post_id
      WHERE t.id = $1
@@ -626,21 +689,6 @@ export async function processPostPublishPageJob({
   const initialTarget = initialRes.rows[0];
   if (!initialTarget) {
     return { outcome: 'ignored_target_not_found' };
-  }
-
-  // Đợt 2 tập trung text/link; media photo/multi_photo/video sẽ mở rộng ở Đợt 3
-  if (!['text', 'link'].includes(initialTarget.post_type)) {
-    await dbPool.query(
-      `UPDATE post_targets
-       SET status = 'failed',
-           last_error_category = 'INTERNAL_ERROR',
-           last_error_message = 'post_type photo/multi_photo/video sẽ được hỗ trợ ở Đợt 3 (chưa cài đặt ở Đợt 2)',
-           updated_at = NOW()
-       WHERE id = $1`,
-      [postTargetId]
-    );
-    await syncMasterPostStatus(dbPool, initialTarget.post_id);
-    return { outcome: 'failed_unsupported_post_type_dot2' };
   }
 
   // Bước 0: Bắt buộc đối soát nếu `needs_reconcile = TRUE` trước khi thử gửi lại POST
@@ -669,7 +717,7 @@ export async function processPostPublishPageJob({
   // Bước 1 & Bước 2: Khóa Page `FOR UPDATE`, kiểm tra khung giờ/quota, và khóa target (bắt 23505 qua SAVEPOINT)
   const prepResult = await withTransaction(dbPool, async (client, txDb) => {
     const tRes = await client.query(
-      `SELECT t.*, p.post_type, p.link_url
+      `SELECT t.*, p.post_type, p.link_url, p.title AS post_title
        FROM post_targets t
        INNER JOIN posts p ON p.id = t.post_id
        WHERE t.id = $1
@@ -715,8 +763,7 @@ export async function processPostPublishPageJob({
     }
 
     const effectiveDryRun = Boolean(
-      config.DRY_RUN === true ||
-        (currentTarget.is_dry_run === true && job?.data?.dryRun !== false)
+      config.DRY_RUN === true || currentTarget.is_dry_run === true
     );
     const now = nowFn();
 
@@ -835,6 +882,16 @@ export async function processPostPublishPageJob({
         return { action: 'skipped_concurrent_lock' };
       }
 
+      const mediaRes = await client.query(
+        `SELECT pm.sort_order, ma.id, ma.source_type, ma.media_type, ma.mime_type,
+                ma.file_size_bytes, ma.storage_path, ma.remote_url, ma.status
+         FROM post_media pm
+         INNER JOIN media_assets ma ON ma.id = pm.media_asset_id
+         WHERE pm.post_id = $1
+         ORDER BY pm.sort_order ASC`,
+        [currentTarget.post_id]
+      );
+
       await syncMasterPostStatus(client, currentTarget.post_id);
       return {
         action: 'locked',
@@ -843,6 +900,8 @@ export async function processPostPublishPageJob({
         effectiveDryRun,
         postType: currentTarget.post_type,
         linkUrl: currentTarget.link_url,
+        postTitle: currentTarget.post_title,
+        mediaAssets: mediaRes.rows,
       };
     } catch (err) {
       if (err?.code === '23505') {
@@ -884,7 +943,7 @@ export async function processPostPublishPageJob({
     return { outcome: prepResult.action, ...prepResult };
   }
 
-  const { target, page, effectiveDryRun, postType, linkUrl } = prepResult;
+  const { target, page, effectiveDryRun, postType, linkUrl, postTitle, mediaAssets } = prepResult;
 
   // Bước 3A: Chế độ Dry-Run -> không gọi Graph API, ghi `dry_run_payload`, giữ `fb_post_id = NULL`
   if (effectiveDryRun) {
@@ -895,6 +954,8 @@ export async function processPostPublishPageJob({
       post_type: postType,
       message: target.rendered_message,
       link: linkUrl || null,
+      media_asset_ids: Array.isArray(mediaAssets) ? mediaAssets.map((m) => m.id) : [],
+      media_count: Array.isArray(mediaAssets) ? mediaAssets.length : 0,
       evaluated_at: nowFn().toISOString(),
     };
 
@@ -962,20 +1023,113 @@ export async function processPostPublishPageJob({
       config.ENCRYPTION_KEYS_JSON
     );
 
-    const fbRes = await graphClient.publishFeedPost({
-      fbPageId: page.fb_page_id,
-      pageAccessToken,
-      message: target.rendered_message,
-      link: postType === 'link' ? linkUrl : undefined,
-      published: true,
-    });
+    let fbRes;
+    if (postType === 'text' || postType === 'link') {
+      fbRes = await graphClient.publishFeedPost({
+        fbPageId: page.fb_page_id,
+        pageAccessToken,
+        message: target.rendered_message,
+        link: postType === 'link' ? linkUrl : undefined,
+        published: true,
+        signal: job?.signal,
+      });
+    } else if (postType === 'photo') {
+      if (!mediaAssets || mediaAssets.length !== 1) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Bài photo thiếu đúng 1 media asset');
+      }
+      const mediaInput = await resolveAssetInput(config, mediaAssets[0]);
+      fbRes = await graphClient.publishPhotoPost({
+        fbPageId: page.fb_page_id,
+        pageAccessToken,
+        caption: target.rendered_message || undefined,
+        imagePath: mediaInput.localPath || undefined,
+        imageUrl: mediaInput.localPath ? undefined : mediaInput.remoteUrl,
+        filename: mediaInput.filename,
+        mimeType: mediaInput.mimeType,
+        published: true,
+        signal: job?.signal,
+      });
+    } else if (postType === 'multi_photo') {
+      if (!mediaAssets || mediaAssets.length < 2) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Bài multi_photo cần ít nhất 2 media assets');
+      }
+      const uploadedIds = Array.isArray(target.fb_unpublished_media_ids)
+        ? [...target.fb_unpublished_media_ids]
+        : [];
+      for (let idx = uploadedIds.length; idx < mediaAssets.length; idx += 1) {
+        const asset = mediaAssets[idx];
+        const mediaInput = await resolveAssetInput(config, asset);
+        const upRes = await graphClient.uploadUnpublishedPhoto({
+          fbPageId: page.fb_page_id,
+          pageAccessToken,
+          imagePath: mediaInput.localPath || undefined,
+          imageUrl: mediaInput.localPath ? undefined : mediaInput.remoteUrl,
+          filename: mediaInput.filename,
+          mimeType: mediaInput.mimeType,
+          signal: job?.signal,
+        });
+        if (!upRes?.id) {
+          throw new GraphApiError({
+            statusCode: 502,
+            code: 'GRAPH_API_INVALID_RESPONSE',
+            message: 'Meta Graph API không trả về id ảnh tạm (published=false)',
+            isAmbiguousAfterSend: true,
+          });
+        }
+        uploadedIds.push(String(upRes.id));
+        await dbPool.query(
+          `UPDATE post_targets
+           SET fb_unpublished_media_ids = $2::jsonb,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [target.id, JSON.stringify(uploadedIds)]
+        );
+      }
+      fbRes = await graphClient.publishFeedPost({
+        fbPageId: page.fb_page_id,
+        pageAccessToken,
+        message: target.rendered_message || undefined,
+        attachedMediaIds: uploadedIds,
+        published: true,
+        signal: job?.signal,
+      });
+    } else if (postType === 'video') {
+      if (!mediaAssets || mediaAssets.length !== 1) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Bài video thiếu đúng 1 media asset');
+      }
+      const mediaInput = await resolveAssetInput(config, mediaAssets[0]);
+      fbRes = await graphClient.publishVideoResumable({
+        fbPageId: page.fb_page_id,
+        pageAccessToken,
+        videoPath: mediaInput.localPath || undefined,
+        videoUrl: mediaInput.localPath ? undefined : mediaInput.remoteUrl,
+        fileSize: mediaInput.fileSize ?? undefined,
+        title: postTitle || undefined,
+        description: target.rendered_message || undefined,
+        filename: mediaInput.filename,
+        mimeType: mediaInput.mimeType,
+        published: true,
+        signal: job?.signal,
+      });
+    } else {
+      throw new AppError(400, 'VALIDATION_ERROR', `post_type không được hỗ trợ: ${postType}`);
+    }
 
     if (abortTriggered || job?.signal?.aborted) {
       await markTargetNeedsReconcileOnTimeout(dbPool, target.id, 'JOB_SIGNAL_ABORTED_AFTER_HTTP');
       return { outcome: 'aborted_marked_needs_reconcile' };
     }
 
-    const fbPostId = fbRes?.id ? String(fbRes.id) : null;
+    const fbPostId =
+      postType === 'photo'
+        ? fbRes?.post_id
+          ? String(fbRes.post_id)
+          : fbRes?.id
+            ? String(fbRes.id)
+            : null
+        : fbRes?.id
+          ? String(fbRes.id)
+          : null;
     if (!fbPostId) {
       throw new GraphApiError({
         statusCode: 502,
@@ -1234,6 +1388,21 @@ export async function registerPostWorkers({
     { pollingIntervalSeconds: 2, batchSize: 1 },
     async () => {
       return runStuckPublishingReconcileJob({ dbPool, config, graphClient, boss });
+    }
+  );
+
+  await boss.schedule(
+    QUEUE_NAMES.RECURRING_SCHEDULE_TICK,
+    '* * * * *',
+    {},
+    { tz: 'Asia/Ho_Chi_Minh' }
+  );
+
+  await boss.work(
+    QUEUE_NAMES.RECURRING_SCHEDULE_TICK,
+    { pollingIntervalSeconds: 2, batchSize: 1 },
+    async () => {
+      return runRecurringScheduleTickJob({ dbPool, config, boss });
     }
   );
 }

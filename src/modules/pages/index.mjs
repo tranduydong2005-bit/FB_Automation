@@ -46,7 +46,10 @@ const TimeWindowSchema = z
       .string()
       .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Thời gian end phải đúng định dạng HH:MM (00:00-23:59)'),
   })
-  .strict();
+  .strict()
+  .refine((w) => w.start !== w.end, {
+    message: 'Thời gian start và end của khung giờ không được trùng nhau',
+  });
 
 export const UpdatePageConfigBodySchema = z
   .object({
@@ -61,10 +64,21 @@ export const UpdatePageConfigBodySchema = z
     min_interval_seconds: z.number().int().min(60).max(86400).optional(),
     allowed_time_windows: z.array(TimeWindowSchema).max(10).optional(),
     template_variables: z
-      .record(z.string().trim().min(1).max(64), z.string().max(1000))
+      .record(
+        z
+          .string()
+          .trim()
+          .regex(/^[a-zA-Z0-9_]{1,32}$/, 'Key của template_variables chỉ gồm [a-zA-Z0-9_], dài 1-32 ký tự'),
+        z.string().max(1000)
+      )
       .optional(),
     configured_insight_metrics: z
-      .array(z.string().trim().min(1).max(100))
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9_]{2,64}$/, 'Tên metric chỉ gồm [a-z0-9_], dài 2-64 ký tự')
+      )
       .max(20)
       .optional(),
   })

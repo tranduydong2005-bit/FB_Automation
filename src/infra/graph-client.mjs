@@ -152,7 +152,7 @@ export function createGraphClient({
       });
 
       throw new GraphApiError({
-        statusCode: response.status >= 400 ? 502 : 502,
+        statusCode: 502,
         code: 'GRAPH_API_ERROR',
         message: `Lỗi từ Meta Graph API (${logLabel}): ${safeFbMessage}`,
         fbCode: fbErr.code ?? null,

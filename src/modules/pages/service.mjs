@@ -332,8 +332,8 @@ export async function updatePageConfig({ dbPool, req, pageId, patch }) {
     setClauses.push(`template_variables = $${values.length}::jsonb`);
   }
   if (patch.configured_insight_metrics !== undefined) {
-    values.push(JSON.stringify(patch.configured_insight_metrics));
-    setClauses.push(`configured_insight_metrics = $${values.length}::jsonb`);
+    values.push(patch.configured_insight_metrics);
+    setClauses.push(`configured_insight_metrics = $${values.length}::text[]`);
   }
 
   setClauses.push(`updated_at = NOW()`);

@@ -73,6 +73,7 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
   let admin2Id;
   let subUserId;
   let inactiveUserId;
+  let sharedAdmin2Token;
 
   // Trạng thái mock Graph API có thể thay đổi linh hoạt giữa các test
   let mockGraphMode = 'happy_initial';
@@ -452,7 +453,7 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     assert.equal(noCsrfPatch.status, 403);
     assert.equal((await noCsrfPatch.json()).error.code, 'CSRF_TOKEN_INVALID');
 
-    // 2d. PATCH /auth/password hợp lệ -> thu hồi cả cookieToken1 và token2, cấp token mới
+    // 2d. PATCH /auth/password qua Cookie -> thu hồi cả cookieToken1 và token2, set cookie mới + trả csrf_token (KHÔNG trả token trong JSON body)
     const okPatch = await fetch(`${baseUrl}/api/v1/auth/password`, {
       method: 'PATCH',
       headers: {
@@ -466,6 +467,8 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     assert.equal(okPatch.status, 200);
     const patchBody = await okPatch.json();
     assert.equal(patchBody.data.password_changed, true);
+    assert.equal(patchBody.data.token, undefined);
+    assert.ok(patchBody.data.csrf_token);
     assert.ok(patchBody.data.revoked_sessions_count >= 2);
     const newCookieToken = extractCookieValue(okPatch.headers.get('set-cookie'), 'fb_session');
     assert.ok(newCookieToken && newCookieToken !== cookieToken1);
@@ -480,19 +483,51 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     });
     assert.equal(oldRes2.status, 401);
 
-    // Token mới dùng được ngay -> rồi logout
+    // 2e. Bearer PATCH /auth/password -> trả token mới trong JSON body và không set Cookie
+    const admin2BearerLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: admin2Email, password: newPassword }),
+    });
+    const admin2BearerToken = (await admin2BearerLogin.json()).data.token;
+    const bearerPatch = await fetch(`${baseUrl}/api/v1/auth/password`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${admin2BearerToken}`,
+      },
+      body: JSON.stringify({ current_password: newPassword, new_password: newPassword }),
+    });
+    assert.equal(bearerPatch.status, 200);
+    assert.equal(bearerPatch.headers.get('set-cookie'), null);
+    const bearerPatchBody = await bearerPatch.json();
+    assert.ok(bearerPatchBody.data.token && bearerPatchBody.data.token !== admin2BearerToken);
+    sharedAdmin2Token = bearerPatchBody.data.token;
+
+    // Token cookie cũ đã bị bearerPatch thu hồi -> login cookie mới rồi logout để kiểm tra logout
+    const loginForLogout = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+      },
+      body: JSON.stringify({ email: admin2Email, password: newPassword }),
+    });
+    const cookieToLogout = extractCookieValue(loginForLogout.headers.get('set-cookie'), 'fb_session');
+    const csrfToLogout = (await loginForLogout.json()).data.csrf_token;
+
     const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
       method: 'POST',
       headers: {
         Origin: 'http://localhost:3000',
-        Cookie: `fb_session=${newCookieToken}`,
-        'X-CSRF-Token': patchBody.data.csrf_token,
+        Cookie: `fb_session=${cookieToLogout}`,
+        'X-CSRF-Token': csrfToLogout,
       },
     });
     assert.equal(logoutRes.status, 200);
 
     const afterLogoutMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
-      headers: { Cookie: `fb_session=${newCookieToken}` },
+      headers: { Cookie: `fb_session=${cookieToLogout}` },
     });
     assert.equal(afterLogoutMe.status, 401);
   });
@@ -509,14 +544,8 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     };
     const admin1Token = await loginToken(admin1Email);
     const subToken = await loginToken(subEmail);
-
-    // Đổi mật khẩu của admin2 ở test 2 -> đăng nhập bằng mật khẩu mới
-    const admin2LoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: admin2Email, password: 'EvenStrongerPassword#2026!' }),
-    });
-    const admin2Token = (await admin2LoginRes.json()).data.token;
+    const admin2Token = sharedAdmin2Token;
+    assert.ok(admin2Token);
 
     // 3a. sub_user gọi OAuth URL -> 403 FORBIDDEN
     const subOAuthRes = await fetch(`${baseUrl}/api/v1/oauth/facebook/url`, {
@@ -697,7 +726,7 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     assert.equal(pageDetailBody.data.quota_today.publishing_now, 1);
     assert.equal(pageDetailBody.data.quota_today.scheduled_on_fb_today, 1);
 
-    // 3h. PATCH /api/v1/pages/:pageId/config: từ chối is_auto_post_enabled=true, chấp nhận false + config
+    // 3h. PATCH /api/v1/pages/:pageId/config: từ chối is_auto_post_enabled=true & schema sai, chấp nhận false + configured_insight_metrics (TEXT[]) + template_variables
     const rejectEnableRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/config`, {
       method: 'PATCH',
       headers: {
@@ -707,6 +736,20 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
       body: JSON.stringify({ is_auto_post_enabled: true }),
     });
     assert.equal(rejectEnableRes.status, 400);
+
+    const badWindowRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/config`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${admin1Token}`,
+      },
+      body: JSON.stringify({
+        allowed_time_windows: [{ start: '08:00', end: '08:00' }],
+        template_variables: { 'invalid-key!': 'x' },
+        configured_insight_metrics: ['INVALID-METRIC'],
+      }),
+    });
+    assert.equal(badWindowRes.status, 400);
 
     const okConfigRes = await fetch(`${baseUrl}/api/v1/pages/${page1Id}/config`, {
       method: 'PATCH',
@@ -719,6 +762,8 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
         max_posts_per_day: 6,
         min_interval_seconds: 1800,
         allowed_time_windows: [{ start: '07:30', end: '21:00' }],
+        template_variables: { brand_name: 'FB Automation' },
+        configured_insight_metrics: ['page_impressions_unique', 'page_post_engagements'],
       }),
     });
     assert.equal(okConfigRes.status, 200);
@@ -726,8 +771,15 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
     assert.equal(okConfigBody.data.page.is_auto_post_enabled, false);
     assert.equal(okConfigBody.data.page.pause_reason, 'MANUAL_ADMIN');
     assert.equal(okConfigBody.data.page.max_posts_per_day, 6);
+    assert.deepEqual(okConfigBody.data.page.configured_insight_metrics, [
+      'page_impressions_unique',
+      'page_post_engagements',
+    ]);
+    assert.deepEqual(okConfigBody.data.page.template_variables, {
+      brand_name: 'FB Automation',
+    });
 
-    // 3i. Worker job runPageSyncCheckJob phát hiện token hỏng -> chuyển reauth_required + tạo system_alert REAUTH_REQUIRED
+    // 3i. Worker job runPageSyncCheckJob phát hiện token hỏng -> chuyển reauth_required, tắt auto-post Page với TOKEN_EXPIRED_190 + tạo alert REAUTH_REQUIRED
     mockGraphMode = 'reauth_required';
     const jobSummary = await runPageSyncCheckJob({
       dbPool: pool,
@@ -742,5 +794,16 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
       await pool.query(`SELECT token_status FROM fb_connected_accounts WHERE id = $1`, [accountId])
     ).rows[0];
     assert.equal(updatedAcct.token_status, 'reauth_required');
+
+    const updatedPage2 = (
+      await pool.query(
+        `SELECT token_status, is_auto_post_enabled, pause_reason, paused_at FROM fb_pages WHERE id = $1`,
+        [page2Id]
+      )
+    ).rows[0];
+    assert.equal(updatedPage2.token_status, 'reauth_required');
+    assert.equal(updatedPage2.is_auto_post_enabled, false);
+    assert.equal(updatedPage2.pause_reason, 'TOKEN_EXPIRED_190');
+    assert.ok(updatedPage2.paused_at);
   });
 });

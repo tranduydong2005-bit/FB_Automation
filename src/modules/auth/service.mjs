@@ -593,11 +593,16 @@ export async function changeOwnPassword({
     serializeSessionCookie(res, config, issued.newSessionBundle.rawToken);
   }
 
-  return {
+  const responseData = {
     password_changed: true,
     revoked_sessions_count: issued.revokedCount,
-    token: issued.newSessionBundle.rawToken,
     csrf_token: issued.newSessionBundle.csrfToken,
     expires_at: issued.newSessionBundle.session.expires_at,
   };
+
+  if (req.authTransport === 'bearer') {
+    responseData.token = issued.newSessionBundle.rawToken;
+  }
+
+  return responseData;
 }

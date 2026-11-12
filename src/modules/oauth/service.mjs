@@ -172,6 +172,9 @@ export async function syncAccountPagesInTx(
       await client.query(
         `UPDATE fb_pages
          SET token_status = 'reauth_required',
+             is_auto_post_enabled = FALSE,
+             pause_reason = 'TOKEN_EXPIRED_190',
+             paused_at = COALESCE(paused_at, NOW()),
              reauth_reason = 'Meta không trả về Page Access Token khi đồng bộ /me/accounts',
              last_synced_at = NOW(),
              last_token_checked_at = NOW(),
@@ -616,6 +619,9 @@ async function markAccountReauthRequired(
     await client.query(
       `UPDATE fb_pages
        SET token_status = 'reauth_required',
+           is_auto_post_enabled = FALSE,
+           pause_reason = 'TOKEN_EXPIRED_190',
+           paused_at = COALESCE(paused_at, NOW()),
            reauth_reason = $2,
            updated_at = NOW()
        WHERE connected_account_id = $1

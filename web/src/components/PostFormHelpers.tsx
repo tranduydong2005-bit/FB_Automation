@@ -1,0 +1,530 @@
+import { useMemo, useState } from 'react';
+import { Check, Film, FolderKanban, Image as ImageIcon, RefreshCw, Search, X } from 'lucide-react';
+import { ApiError, mediaApi, pageGroupsApi, pagesApi } from '../lib/api';
+import type { FbPage, MediaAsset, PageGroup, PostType } from '../types/api';
+import { formatBytes, getPageStatusBadge, StatusBadge } from './StatusBadge';
+
+export function formatApiError(err: unknown, fallback: string): string {
+  if (!(err instanceof ApiError)) {
+    return err instanceof Error ? err.message : fallback;
+  }
+  const base = `[${err.code}] ${err.message}`;
+  if (!err.details || typeof err.details !== 'object') {
+    return base;
+  }
+  const detailsObj = err.details as Record<string, unknown>;
+  const extraParts: string[] = [];
+
+  if (Array.isArray(detailsObj.issues) && detailsObj.issues.length > 0) {
+    const issueSummary = detailsObj.issues
+      .slice(0, 4)
+      .map((item) => {
+        if (!item || typeof item !== 'object') return String(item);
+        const rec = item as Record<string, unknown>;
+        const path = Array.isArray(rec.path) ? rec.path.join('.') : String(rec.path ?? '');
+        const msg = String(rec.message ?? '');
+        return path ? `${path}: ${msg}` : msg;
+      })
+      .join('; ');
+    if (issueSummary) extraParts.push(issueSummary);
+  }
+
+  if (Array.isArray(detailsObj.pages) && detailsObj.pages.length > 0) {
+    const pageSummary = detailsObj.pages
+      .slice(0, 5)
+      .map((p) => {
+        if (!p || typeof p !== 'object') return String(p);
+        const rec = p as Record<string, unknown>;
+        return `${rec.page_name || rec.page_id || 'Page'}: ${rec.reason || rec.status || 'không hợp lệ'}`;
+      })
+      .join('; ');
+    if (pageSummary) extraParts.push(pageSummary);
+  }
+
+  if (typeof detailsObj.post_id === 'string') {
+    extraParts.push(`post_id=${detailsObj.post_id}`);
+  }
+  if (Array.isArray(detailsObj.blocked_pages) && detailsObj.blocked_pages.length > 0) {
+    extraParts.push(`Page bị chặn: ${detailsObj.blocked_pages.length}`);
+  }
+
+  return extraParts.length > 0 ? `${base} — ${extraParts.join(' | ')}` : base;
+}
+
+export async function loadAllPagesCatalog(): Promise<FbPage[]> {
+  const collected: FbPage[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 5; i += 1) {
+    const res = await pagesApi.list({ limit: 100, cursor });
+    collected.push(...res.data.items);
+    if (!res.data.pagination.has_more || !res.data.pagination.next_cursor) break;
+    cursor = res.data.pagination.next_cursor;
+  }
+  return collected;
+}
+
+export async function loadAllPageGroupsCatalog(): Promise<PageGroup[]> {
+  const collected: PageGroup[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 5; i += 1) {
+    const res = await pageGroupsApi.list({ limit: 100, cursor });
+    collected.push(...res.data.items);
+    if (!res.data.next_cursor) break;
+    cursor = res.data.next_cursor;
+  }
+  return collected;
+}
+
+export async function loadReadyMediaCatalog(): Promise<MediaAsset[]> {
+  const collected: MediaAsset[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 3; i += 1) {
+    const res = await mediaApi.list({ limit: 100, status: 'ready', cursor });
+    collected.push(...res.data.items);
+    if (!res.data.next_cursor) break;
+    cursor = res.data.next_cursor;
+  }
+  return collected;
+}
+
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+export function toVnDatetimeLocalInput(date: Date): string {
+  const vn = new Date(date.getTime() + VN_OFFSET_MS);
+  const y = vn.getUTCFullYear();
+  const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(vn.getUTCDate()).padStart(2, '0');
+  const hh = String(vn.getUTCHours()).padStart(2, '0');
+  const mm = String(vn.getUTCMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d}T${hh}:${mm}`;
+}
+
+export function vnDatetimeLocalToIsoOffset(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed}:00+07:00`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed}+07:00`;
+  }
+  return trimmed;
+}
+
+export function toVnTodayYmd(): string {
+  return toVnDatetimeLocalInput(new Date()).slice(0, 10);
+}
+
+export function validatePostContentClient({
+  postType,
+  baseMessage,
+  linkUrl,
+  mediaAssetIds,
+}: {
+  postType: PostType;
+  baseMessage: string;
+  linkUrl: string;
+  mediaAssetIds: string[];
+}): string | null {
+  const msg = baseMessage.trim();
+  const link = linkUrl.trim();
+
+  if (postType === 'text') {
+    if (!msg) return 'Bài text bắt buộc có nội dung (base_message).';
+    if (link) return 'Bài text không được có link_url (hãy chọn loại link).';
+    if (mediaAssetIds.length > 0) return 'Bài text không đính kèm media.';
+  } else if (postType === 'link') {
+    if (!link) return 'Bài link bắt buộc có link_url.';
+    if (mediaAssetIds.length > 0) return 'Bài link không đính kèm media.';
+  } else if (postType === 'photo') {
+    if (link) return 'Bài photo không dùng link_url riêng.';
+    if (mediaAssetIds.length !== 1) return 'Bài 1 ảnh (photo) phải chọn đúng 1 ảnh.';
+  } else if (postType === 'multi_photo') {
+    if (link) return 'Bài nhiều ảnh không dùng link_url riêng.';
+    if (mediaAssetIds.length < 2 || mediaAssetIds.length > 10) {
+      return 'Bài nhiều ảnh (multi_photo) cần chọn từ 2 đến 10 ảnh.';
+    }
+  } else if (postType === 'video') {
+    if (link) return 'Bài video không dùng link_url riêng.';
+    if (mediaAssetIds.length !== 1) return 'Bài video phải chọn đúng 1 video.';
+  }
+  return null;
+}
+
+export function MediaPickerSection({
+  postType,
+  selectedIds,
+  mediaCatalog,
+  loading,
+  onRefresh,
+  onChange,
+}: {
+  postType: PostType;
+  selectedIds: string[];
+  mediaCatalog: MediaAsset[];
+  loading?: boolean;
+  onRefresh: () => void;
+  onChange: (nextIds: string[]) => void;
+}) {
+  const [search, setSearch] = useState('');
+
+  const expectedMediaType =
+    postType === 'video' ? 'video' : postType === 'photo' || postType === 'multi_photo' ? 'image' : null;
+
+  const filteredMedia = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return mediaCatalog.filter((item) => {
+      if (item.status !== 'ready') return false;
+      if (expectedMediaType && item.media_type !== expectedMediaType) return false;
+      if (!q) return true;
+      const name = (item.original_filename || item.remote_url || item.id).toLowerCase();
+      return name.includes(q);
+    });
+  }, [mediaCatalog, expectedMediaType, search]);
+
+  if (!expectedMediaType) {
+    return null;
+  }
+
+  const maxAllowed = postType === 'multi_photo' ? 10 : 1;
+
+  function toggleMedia(id: string) {
+    if (selectedIds.includes(id)) {
+      onChange(selectedIds.filter((item) => item !== id));
+      return;
+    }
+    if (maxAllowed === 1) {
+      onChange([id]);
+      return;
+    }
+    if (selectedIds.length >= maxAllowed) return;
+    onChange([...selectedIds, id]);
+  }
+
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold text-slate-800">
+            Chọn Media đính kèm ({selectedIds.length}/{maxAllowed === 1 ? '1' : '2..10'})
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {postType === 'video'
+              ? 'Chỉ hiển thị media loại video đang ở trạng thái ready.'
+              : 'Chỉ hiển thị media loại ảnh (image) đang ở trạng thái ready.'}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={loading}
+          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Làm mới kho Media
+        </button>
+      </div>
+
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-slate-400" />
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Tìm theo tên file hoặc URL..."
+          className="w-full rounded-md border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-slate-500 focus:outline-none"
+        />
+      </div>
+
+      {filteredMedia.length === 0 ? (
+        <div className="rounded border border-dashed border-slate-300 bg-white px-3 py-4 text-center text-xs text-slate-500">
+          Chưa có {expectedMediaType === 'video' ? 'video' : 'ảnh'} phù hợp trong kho Media. Hãy
+          vào mục <strong>Thư viện Media</strong> để tải lên trước.
+        </div>
+      ) : (
+        <div className="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+          {filteredMedia.map((item) => {
+            const checked = selectedIds.includes(item.id);
+            const orderIdx = selectedIds.indexOf(item.id);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => toggleMedia(item.id)}
+                className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left text-xs transition ${
+                  checked
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-400'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  {item.media_type === 'video' ? (
+                    <Film className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className="truncate font-medium">
+                    {item.original_filename || item.remote_url || item.id.slice(0, 8)}
+                  </span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5 text-[11px] opacity-85">
+                  <span>{formatBytes(item.file_size_bytes)}</span>
+                  {checked && (
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-white px-1 text-[10px] font-bold text-slate-900">
+                      {maxAllowed === 1 ? <Check className="h-3 w-3" /> : orderIdx + 1}
+                    </span>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function PageAndGroupSelector({
+  pages,
+  groups,
+  selectedPageIds,
+  selectedGroupIds,
+  pageVariants,
+  onChangePageIds,
+  onChangeGroupIds,
+  onChangePageVariants,
+  maxTargets = 50,
+}: {
+  pages: FbPage[];
+  groups: PageGroup[];
+  selectedPageIds: string[];
+  selectedGroupIds: string[];
+  pageVariants: Record<string, string>;
+  onChangePageIds: (ids: string[]) => void;
+  onChangeGroupIds?: (ids: string[]) => void;
+  onChangePageVariants: (next: Record<string, string>) => void;
+  maxTargets?: number;
+}) {
+  const [pageSearch, setPageSearch] = useState('');
+  const [variantEditorPageId, setVariantEditorPageId] = useState('');
+
+  const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
+  const groupMap = useMemo(() => new Map(groups.map((g) => [g.id, g])), [groups]);
+
+  const resolvedUniquePageIds = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    for (const id of selectedPageIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+    for (const gid of selectedGroupIds) {
+      const grp = groupMap.get(gid);
+      if (!grp) continue;
+      for (const pid of grp.page_ids) {
+        if (!seen.has(pid)) {
+          seen.add(pid);
+          ordered.push(pid);
+        }
+      }
+    }
+    return ordered;
+  }, [selectedPageIds, selectedGroupIds, groupMap]);
+
+  const filteredPages = useMemo(() => {
+    const q = pageSearch.trim().toLowerCase();
+    if (!q) return pages;
+    return pages.filter(
+      (p) => p.page_name.toLowerCase().includes(q) || p.fb_page_id.toLowerCase().includes(q)
+    );
+  }, [pages, pageSearch]);
+
+  function togglePage(id: string) {
+    if (selectedPageIds.includes(id)) {
+      onChangePageIds(selectedPageIds.filter((x) => x !== id));
+    } else {
+      onChangePageIds([...selectedPageIds, id]);
+    }
+  }
+
+  function handleGroupAction(group: PageGroup) {
+    if (onChangeGroupIds) {
+      if (selectedGroupIds.includes(group.id)) {
+        onChangeGroupIds(selectedGroupIds.filter((x) => x !== group.id));
+      } else {
+        onChangeGroupIds([...selectedGroupIds, group.id]);
+      }
+      return;
+    }
+    // Chế độ quick-fill cho Post đơn: trộn page_ids của nhóm vào selectedPageIds
+    const merged = new Set([...selectedPageIds, ...group.page_ids]);
+    onChangePageIds(Array.from(merged));
+  }
+
+  function setVariantText(pageId: string, text: string) {
+    const next = { ...pageVariants };
+    if (!text.trim()) {
+      delete next[pageId];
+    } else {
+      next[pageId] = text;
+    }
+    onChangePageVariants(next);
+  }
+
+  const exceedsLimit = resolvedUniquePageIds.length > maxTargets;
+
+  return (
+    <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-slate-800">
+          Page đích ({resolvedUniquePageIds.length}/{maxTargets} Page duy nhất)
+        </div>
+        {exceedsLimit && (
+          <span className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+            Vượt quá giới hạn {maxTargets} Page!
+          </span>
+        )}
+      </div>
+
+      {groups.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-medium text-slate-600">
+            {onChangeGroupIds ? 'Chọn theo Nhóm Page (gửi target_group_ids):' : 'Điền nhanh từ Nhóm Page:'}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {groups.map((grp) => {
+              const active = onChangeGroupIds ? selectedGroupIds.includes(grp.id) : false;
+              return (
+                <button
+                  key={grp.id}
+                  type="button"
+                  onClick={() => handleGroupAction(grp)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition ${
+                    active
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <FolderKanban className="h-3 w-3" />
+                  <span>{grp.name}</span>
+                  <span className="opacity-70">({grp.page_count})</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-slate-400" />
+          <input
+            type="text"
+            value={pageSearch}
+            onChange={(e) => setPageSearch(e.target.value)}
+            placeholder="Tìm Page theo tên hoặc Facebook Page ID..."
+            className="w-full rounded-md border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-slate-500 focus:outline-none"
+          />
+        </div>
+        <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+          {filteredPages.map((page) => {
+            const checked = selectedPageIds.includes(page.id);
+            const badge = getPageStatusBadge(page.status);
+            return (
+              <label
+                key={page.id}
+                className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
+                  checked ? 'border-slate-900 bg-white ring-1 ring-slate-900' : 'border-slate-200 bg-white'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => togglePage(page.id)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
+                  />
+                  <span className="truncate font-medium text-slate-800">{page.page_name}</span>
+                </span>
+                <StatusBadge label={badge.label} tone={badge.tone} />
+              </label>
+            );
+          })}
+        </div>
+      </div>
+
+      {resolvedUniquePageIds.length > 0 && (
+        <div className="space-y-2 border-t border-slate-200 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-slate-700">
+              Biến thể nội dung riêng theo Page (tùy chọn, hỗ trợ {'{{ten_page}}'}, {'{{branch_name}}'}...)
+            </span>
+            <select
+              value={variantEditorPageId}
+              onChange={(e) => setVariantEditorPageId(e.target.value)}
+              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
+            >
+              <option value="">+ Thêm biến thể cho Page...</option>
+              {resolvedUniquePageIds
+                .filter((id) => !Object.hasOwn(pageVariants, id))
+                .map((id) => (
+                  <option key={id} value={id}>
+                    {pageMap.get(id)?.page_name || id}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          {variantEditorPageId && !Object.hasOwn(pageVariants, variantEditorPageId) && (
+            <div className="flex items-center gap-2 rounded border border-slate-200 bg-white p-2">
+              <span className="text-xs font-medium text-slate-700">
+                {pageMap.get(variantEditorPageId)?.page_name || variantEditorPageId}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onChangePageVariants({ ...pageVariants, [variantEditorPageId]: '' });
+                  setVariantEditorPageId('');
+                }}
+                className="ml-auto rounded bg-slate-900 px-2 py-1 text-xs font-medium text-white"
+              >
+                Mở ô nhập biến thể
+              </button>
+            </div>
+          )}
+
+          {Object.entries(pageVariants)
+            .filter(([pid]) => resolvedUniquePageIds.includes(pid))
+            .map(([pid, text]) => (
+              <div key={pid} className="space-y-1 rounded border border-slate-200 bg-white p-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-800">
+                    Biến thể cho: {pageMap.get(pid)?.page_name || pid}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setVariantText(pid, '')}
+                    className="text-slate-400 hover:text-rose-600"
+                    title="Xóa biến thể"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <textarea
+                  rows={2}
+                  value={text}
+                  onChange={(e) =>
+                    onChangePageVariants({ ...pageVariants, [pid]: e.target.value })
+                  }
+                  placeholder="Nội dung riêng cho Page này (bỏ trống sẽ dùng base_message)..."
+                  className="w-full rounded border border-slate-300 px-2 py-1 text-xs focus:border-slate-500 focus:outline-none"
+                />
+              </div>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}

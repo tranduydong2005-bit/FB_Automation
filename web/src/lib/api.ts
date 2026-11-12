@@ -6,9 +6,19 @@ import type {
   ConnectedAccount,
   FbPage,
   LoginData,
+  MediaAsset,
+  MediaStatus,
+  MediaType,
   PageGroup,
   PageStatus,
+  PostDto,
+  PostStatus,
+  PostTargetDto,
+  PostType,
   QuotaToday,
+  RecurringFrequency,
+  RecurringScheduleDto,
+  ScheduleMode,
   SessionItem,
   SyncSummary,
   TimeWindow,
@@ -119,7 +129,10 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   }
 
   let encodedBody: BodyInit | undefined;
-  if (options.body !== undefined) {
+  if (options.body instanceof FormData) {
+    // Tuyệt đối không tự gán Content-Type cho multipart/form-data để trình duyệt tự thêm boundary
+    encodedBody = options.body;
+  } else if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     encodedBody = JSON.stringify(options.body);
   }
@@ -406,6 +419,351 @@ export const pageGroupsApi = {
   remove(groupId: string) {
     return apiFetch<{ deleted_group_id: string }>(
       `/api/v1/page-groups/${encodeURIComponent(groupId)}`,
+      { method: 'DELETE' }
+    );
+  },
+};
+
+export interface ListMediaParams {
+  limit?: number;
+  cursor?: string;
+  media_type?: MediaType;
+  status?: MediaStatus;
+}
+
+export interface MediaFromUrlInput {
+  media_type: MediaType;
+  remote_url: string;
+  mime_type:
+    | 'image/jpeg'
+    | 'image/png'
+    | 'image/webp'
+    | 'image/gif'
+    | 'video/mp4'
+    | 'video/quicktime';
+}
+
+export const mediaApi = {
+  list(params: ListMediaParams = {}) {
+    const sp = new URLSearchParams();
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.cursor) sp.set('cursor', params.cursor);
+    if (params.media_type) sp.set('media_type', params.media_type);
+    if (params.status) sp.set('status', params.status);
+    const qs = sp.toString();
+    return apiFetch<{ items: MediaAsset[]; next_cursor: string | null }>(
+      `/api/v1/media${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+  },
+
+  upload(file: File) {
+    const formData = new FormData();
+    formData.append('file', file);
+    return apiFetch<{ media: MediaAsset }>('/api/v1/media/upload', {
+      method: 'POST',
+      body: formData,
+      idempotencyKey: true,
+    });
+  },
+
+  fromUrl(payload: MediaFromUrlInput) {
+    return apiFetch<{ media: MediaAsset }>('/api/v1/media/from-url', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: true,
+    });
+  },
+
+  getDetails(mediaId: string) {
+    return apiFetch<{ media: MediaAsset }>(`/api/v1/media/${encodeURIComponent(mediaId)}`, {
+      method: 'GET',
+    });
+  },
+
+  remove(mediaId: string) {
+    return apiFetch<{ media: MediaAsset }>(`/api/v1/media/${encodeURIComponent(mediaId)}`, {
+      method: 'DELETE',
+    });
+  },
+};
+
+export interface PostTargetInput {
+  page_id: string;
+  variant_message?: string;
+}
+
+export interface CreatePostInput {
+  title?: string;
+  post_type: PostType;
+  base_message: string;
+  link_url?: string;
+  media_asset_ids: string[];
+  dedup_window_hours?: number;
+  dry_run?: true;
+  targets: PostTargetInput[];
+}
+
+export interface UpdatePostInput {
+  title?: string | null;
+  post_type?: PostType;
+  base_message?: string;
+  link_url?: string | null;
+  media_asset_ids?: string[];
+  dedup_window_hours?: number;
+  targets?: PostTargetInput[];
+}
+
+export interface ListPostsParams {
+  limit?: number;
+  cursor?: string;
+  status?: PostStatus;
+  page_id?: string;
+  include_dry_run?: boolean;
+}
+
+export interface PublishNowInput {
+  stagger_delay_sec?: number;
+  jitter_max_sec?: number;
+  dry_run?: true;
+}
+
+export interface SchedulePostInput {
+  schedule_mode: 'internal' | 'fb_native';
+  scheduled_at: string;
+  timezone: 'Asia/Ho_Chi_Minh';
+  stagger_delay_sec?: number;
+  jitter_max_sec?: number;
+  dry_run?: true;
+}
+
+export const postsApi = {
+  list(params: ListPostsParams = {}) {
+    const sp = new URLSearchParams();
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.cursor) sp.set('cursor', params.cursor);
+    if (params.status) sp.set('status', params.status);
+    if (params.page_id) sp.set('page_id', params.page_id);
+    if (typeof params.include_dry_run === 'boolean') {
+      sp.set('include_dry_run', String(params.include_dry_run));
+    }
+    const qs = sp.toString();
+    return apiFetch<{ items: PostDto[]; next_cursor: string | null; has_more: boolean }>(
+      `/api/v1/posts${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+  },
+
+  getDetails(postId: string, includeDryRun = true) {
+    const sp = new URLSearchParams();
+    sp.set('include_dry_run', String(includeDryRun));
+    return apiFetch<{ post: PostDto }>(
+      `/api/v1/posts/${encodeURIComponent(postId)}?${sp.toString()}`,
+      { method: 'GET' }
+    );
+  },
+
+  create(payload: CreatePostInput) {
+    return apiFetch<{ post: PostDto }>('/api/v1/posts', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: true,
+    });
+  },
+
+  update(postId: string, payload: UpdatePostInput) {
+    return apiFetch<{ post: PostDto }>(`/api/v1/posts/${encodeURIComponent(postId)}`, {
+      method: 'PATCH',
+      body: payload,
+    });
+  },
+
+  remove(postId: string) {
+    return apiFetch<{ deleted_post_id?: string; post_id?: string }>(
+      `/api/v1/posts/${encodeURIComponent(postId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  publishNow(postId: string, payload: PublishNowInput = {}) {
+    return apiFetch<{ post: PostDto; queued_target_ids?: string[] }>(
+      `/api/v1/posts/${encodeURIComponent(postId)}/publish-now`,
+      {
+        method: 'POST',
+        body: payload,
+        idempotencyKey: true,
+      }
+    );
+  },
+
+  schedule(postId: string, payload: SchedulePostInput) {
+    return apiFetch<{ post: PostDto; scheduled_target_ids?: string[] }>(
+      `/api/v1/posts/${encodeURIComponent(postId)}/schedule`,
+      {
+        method: 'POST',
+        body: payload,
+        idempotencyKey: true,
+      }
+    );
+  },
+
+  cancel(postId: string) {
+    return apiFetch<{
+      post: PostDto;
+      cancelled_target_ids?: string[];
+      [key: string]: unknown;
+    }>(`/api/v1/posts/${encodeURIComponent(postId)}/cancel`, {
+      method: 'POST',
+      body: {},
+      idempotencyKey: true,
+    });
+  },
+
+  getTargetDetails(targetId: string) {
+    return apiFetch<{ post_target: PostTargetDto }>(
+      `/api/v1/post-targets/${encodeURIComponent(targetId)}`,
+      { method: 'GET' }
+    );
+  },
+
+  cancelTarget(targetId: string) {
+    return apiFetch<{
+      post_target: PostTargetDto;
+      cancelled_target_ids?: string[];
+      post_status?: PostStatus;
+    }>(`/api/v1/post-targets/${encodeURIComponent(targetId)}/cancel`, {
+      method: 'POST',
+      body: {},
+      idempotencyKey: true,
+    });
+  },
+
+  retryTarget(targetId: string) {
+    return apiFetch<{
+      reconciled_before_retry: boolean;
+      already_published: boolean;
+      queued: boolean;
+      post_target: PostTargetDto;
+    }>(`/api/v1/post-targets/${encodeURIComponent(targetId)}/retry`, {
+      method: 'POST',
+      body: {},
+      idempotencyKey: true,
+    });
+  },
+};
+
+export interface CreateBulkPostInput {
+  post_type: PostType;
+  title?: string;
+  base_message: string;
+  link_url?: string;
+  media_asset_ids: string[];
+  target_page_ids: string[];
+  target_group_ids: string[];
+  page_variants: Record<string, string>;
+  schedule_mode: ScheduleMode;
+  scheduled_at?: string;
+  timezone: 'Asia/Ho_Chi_Minh';
+  stagger_delay_sec: number;
+  jitter_max_sec: number;
+  dedup_window_hours: number;
+  dry_run?: true;
+}
+
+export const bulkPostsApi = {
+  create(payload: CreateBulkPostInput) {
+    return apiFetch<{
+      post: PostDto;
+      queued_target_ids?: string[];
+      scheduled_target_ids?: string[];
+      resolved_page_ids?: string[];
+    }>('/api/v1/bulk-posts', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: true,
+    });
+  },
+};
+
+export interface CreateRecurringScheduleInput {
+  title: string;
+  post_type: PostType;
+  base_message: string;
+  link_url?: string;
+  media_asset_ids: string[];
+  frequency: RecurringFrequency;
+  days_of_week: number[];
+  time_of_day: string;
+  timezone: 'Asia/Ho_Chi_Minh';
+  start_date: string;
+  end_date?: string;
+  stagger_delay_sec: number;
+  jitter_max_sec: number;
+  target_page_ids: string[];
+  target_group_ids: string[];
+  page_variants: Record<string, string>;
+  dry_run?: true;
+}
+
+export interface UpdateRecurringScheduleInput {
+  title?: string;
+  base_message?: string;
+  link_url?: string | null;
+  media_asset_ids?: string[];
+  frequency?: RecurringFrequency;
+  days_of_week?: number[];
+  time_of_day?: string;
+  start_date?: string;
+  end_date?: string | null;
+  stagger_delay_sec?: number;
+  jitter_max_sec?: number;
+  target_page_ids?: string[];
+  target_group_ids?: string[];
+  page_variants?: Record<string, string>;
+  is_active?: boolean;
+}
+
+export const recurringApi = {
+  list(params: { limit?: number; cursor?: string; is_active?: boolean } = {}) {
+    const sp = new URLSearchParams();
+    if (params.limit) sp.set('limit', String(params.limit));
+    if (params.cursor) sp.set('cursor', params.cursor);
+    if (typeof params.is_active === 'boolean') sp.set('is_active', String(params.is_active));
+    const qs = sp.toString();
+    return apiFetch<{ items: RecurringScheduleDto[]; next_cursor: string | null }>(
+      `/api/v1/recurring-schedules${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+  },
+
+  getDetails(scheduleId: string) {
+    return apiFetch<{ recurring_schedule: RecurringScheduleDto }>(
+      `/api/v1/recurring-schedules/${encodeURIComponent(scheduleId)}`,
+      { method: 'GET' }
+    );
+  },
+
+  create(payload: CreateRecurringScheduleInput) {
+    return apiFetch<{ recurring_schedule: RecurringScheduleDto }>('/api/v1/recurring-schedules', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: true,
+    });
+  },
+
+  update(scheduleId: string, payload: UpdateRecurringScheduleInput) {
+    return apiFetch<{ recurring_schedule: RecurringScheduleDto }>(
+      `/api/v1/recurring-schedules/${encodeURIComponent(scheduleId)}`,
+      {
+        method: 'PATCH',
+        body: payload,
+      }
+    );
+  },
+
+  remove(scheduleId: string) {
+    return apiFetch<{ deleted_schedule_id?: string; recurring_schedule_id?: string }>(
+      `/api/v1/recurring-schedules/${encodeURIComponent(scheduleId)}`,
       { method: 'DELETE' }
     );
   },

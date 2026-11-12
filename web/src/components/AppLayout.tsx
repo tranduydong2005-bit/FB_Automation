@@ -6,6 +6,7 @@ import {
   History,
   Image as ImageIcon,
   KeyRound,
+  Layers,
   LayoutGrid,
   Link2,
   LogOut,
@@ -33,9 +34,10 @@ const PRIMARY_ITEMS: NavItem[] = [
 ];
 
 const PHASE_2_ITEMS: NavItem[] = [
-  { to: '/coming-soon/posts', label: 'Bài viết & Đăng bài', icon: FileText, badge: 'Đợt 2' },
-  { to: '/coming-soon/media', label: 'Thư viện Media', icon: ImageIcon, badge: 'Đợt 2' },
-  { to: '/coming-soon/schedules', label: 'Lịch định kỳ', icon: CalendarClock, badge: 'Đợt 2' },
+  { to: '/posts', label: 'Bài viết & Lên lịch', icon: FileText },
+  { to: '/bulk-posts', label: 'Đăng hàng loạt', icon: Layers },
+  { to: '/media', label: 'Thư viện Media', icon: ImageIcon },
+  { to: '/schedules', label: 'Lịch định kỳ', icon: CalendarClock },
 ];
 
 const PHASE_3_ITEMS: NavItem[] = [

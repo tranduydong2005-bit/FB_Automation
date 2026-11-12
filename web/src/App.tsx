@@ -2,12 +2,16 @@ import type { ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { BulkPostsPage } from './pages/BulkPostsPage';
 import { ConnectedAccountsPage } from './pages/ConnectedAccountsPage';
 import { LoginPage } from './pages/LoginPage';
+import { MediaPage } from './pages/MediaPage';
 import { OAuthCallbackPage } from './pages/OAuthCallbackPage';
 import { PageGroupsPage } from './pages/PageGroupsPage';
 import { PagesPage } from './pages/PagesPage';
 import { PlaceholderPage } from './pages/PlaceholderPage';
+import { PostsPage } from './pages/PostsPage';
+import { RecurringSchedulesPage } from './pages/RecurringSchedulesPage';
 import { SecurityPage } from './pages/SecurityPage';
 
 function RequireAuth({ children }: { children: ReactNode }) {
@@ -79,37 +83,13 @@ export function App() {
               }
             />
 
-            {/* Placeholder routes cho Frontend Đợt 2 & Đợt 3 */}
-            <Route
-              path="/coming-soon/posts"
-              element={
-                <PlaceholderPage
-                  title="Bài viết & Đăng bài hàng loạt"
-                  phase="Đợt 2"
-                  description="API Backend (/api/v1/posts, /api/v1/bulk-posts) đã hoàn thiện. Giao diện soạn bài, biến thể Page và đăng/hẹn lịch sẽ được dựng ở Frontend Đợt 2."
-                />
-              }
-            />
-            <Route
-              path="/coming-soon/media"
-              element={
-                <PlaceholderPage
-                  title="Thư viện Media"
-                  phase="Đợt 2"
-                  description="API upload ảnh/video và tải từ URL (/api/v1/media) đã sẵn sàng. Giao diện quản lý media sẽ được dựng ở Frontend Đợt 2."
-                />
-              }
-            />
-            <Route
-              path="/coming-soon/schedules"
-              element={
-                <PlaceholderPage
-                  title="Lịch định kỳ"
-                  phase="Đợt 2"
-                  description="API lịch lặp daily/weekly (/api/v1/recurring-schedules) đã sẵn sàng ở Backend và sẽ được tích hợp ở Frontend Đợt 2."
-                />
-              }
-            />
+            {/* Routes cho Frontend Đợt 2 */}
+            <Route path="/posts" element={<PostsPage />} />
+            <Route path="/bulk-posts" element={<BulkPostsPage />} />
+            <Route path="/media" element={<MediaPage />} />
+            <Route path="/schedules" element={<RecurringSchedulesPage />} />
+
+            {/* Placeholder routes cho Frontend Đợt 3 */}
             <Route
               path="/coming-soon/insights"
               element={

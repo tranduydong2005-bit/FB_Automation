@@ -176,3 +176,147 @@ export interface ApiErrorEnvelope {
   request_id?: string;
   error: ApiErrorPayload;
 }
+
+// ===== Đợt 2: Media, Posts, Post Targets, Bulk Posts, Recurring Schedules =====
+
+export type MediaType = 'image' | 'video';
+export type MediaSourceType = 'upload' | 'remote_url';
+export type MediaStatus = 'ready' | 'deleted';
+
+export interface MediaAsset {
+  id: string;
+  uploaded_by: string;
+  source_type: MediaSourceType;
+  media_type: MediaType;
+  original_filename: string | null;
+  mime_type: string;
+  file_size_bytes: number | null;
+  storage_path: string | null;
+  remote_url: string | null;
+  sha256_checksum: string;
+  status: MediaStatus;
+  created_at: string;
+}
+
+export type PostType = 'text' | 'link' | 'photo' | 'multi_photo' | 'video';
+export type PostStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'processing'
+  | 'completed'
+  | 'partial_failed'
+  | 'failed'
+  | 'cancelled';
+
+export type PostTargetStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'scheduled_on_fb'
+  | 'publishing'
+  | 'published'
+  | 'failed_retryable'
+  | 'failed'
+  | 'cancelled';
+
+export type ScheduleMode = 'immediate' | 'internal' | 'fb_native';
+
+export interface PostTargetDto {
+  id: string;
+  post_id: string;
+  page_id: string;
+  fb_page_id: string | null;
+  page_name: string | null;
+  variant_message: string | null;
+  rendered_message: string | null;
+  content_hash: string;
+  schedule_mode: ScheduleMode | null;
+  scheduled_for: string | null;
+  fb_scheduled_publish_time: number | null;
+  status: PostTargetStatus;
+  queue_job_id: string | null;
+  fb_post_id: string | null;
+  fb_permalink_url: string | null;
+  fb_unpublished_media_ids: unknown[] | null;
+  is_dry_run: boolean;
+  dry_run_payload: Record<string, unknown> | null;
+  attempt_count: number;
+  max_attempts: number;
+  publishing_started_at: string | null;
+  publishing_heartbeat_at: string | null;
+  publishing_lease_expires_at: string | null;
+  published_at: string | null;
+  next_retry_at: string | null;
+  needs_reconcile: boolean;
+  reconciled_at: string | null;
+  reconcile_status: string | null;
+  reconcile_note: string | null;
+  last_error_code: number | null;
+  last_error_subcode: number | null;
+  last_error_category: string | null;
+  last_error_message: string | null;
+  last_fbtrace_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PostTargetSummary {
+  total: number;
+  draft: number;
+  scheduled: number;
+  publishing: number;
+  published: number;
+  failed_retryable: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface PostDto {
+  id: string;
+  author_id: string;
+  recurring_schedule_id: string | null;
+  title: string | null;
+  post_type: PostType;
+  base_message: string;
+  link_url: string | null;
+  media_asset_ids: string[];
+  status: PostStatus;
+  schedule_mode: ScheduleMode | null;
+  scheduled_at: string | null;
+  timezone: string;
+  stagger_delay_sec: number;
+  jitter_max_sec: number;
+  dedup_window_hours: number;
+  target_summary: PostTargetSummary;
+  targets: PostTargetDto[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type RecurringFrequency = 'daily' | 'weekly';
+
+export interface RecurringScheduleDto {
+  id: string;
+  created_by: string;
+  title: string;
+  post_type: PostType;
+  base_message: string;
+  link_url: string | null;
+  media_asset_ids: string[];
+  frequency: RecurringFrequency;
+  days_of_week: number[];
+  time_of_day: string;
+  timezone: string;
+  stagger_delay_sec: number;
+  jitter_max_sec: number;
+  target_page_ids: string[];
+  target_group_ids: string[];
+  page_variants: Record<string, string>;
+  is_dry_run: boolean;
+  is_active: boolean;
+  start_date: string;
+  end_date: string | null;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  created_at: string;
+  updated_at: string;
+}

@@ -1,14 +1,84 @@
 /**
  * Chuỗi Middleware bảo mật của Express theo đúng thứ tự kiến trúc:
- *   request_id → CORS allowlist → auth → CSRF/Origin → rate limit → quyền (RBAC/Page) → multer
+ *   request_id → CORS allowlist → rate limit theo IP (trước Auth) → auth → CSRF/Origin → rate limit theo user → quyền (RBAC/Page) → giới hạn đồng thời → multer (diskStorage) → verifyMagicBytes
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import multer from 'multer';
 import { AppError, buildErrorBody, computeEffectiveDryRun } from '../common/errors.mjs';
 import { logger } from '../common/logger.mjs';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+async function safeUnlinkTempFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') {
+    return;
+  }
+  await fs.promises.unlink(filePath).catch(() => {});
+}
+
+/**
+ * Nhận diện loại media (`image` | `video`) từ magic bytes thực tế ở đầu file.
+ * Trả về `null` nếu không khớp các định dạng cho phép.
+ */
+export function detectMediaTypeFromMagicBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) {
+    return null;
+  }
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mediaType: 'image', ext: 'jpg', mimeType: 'image/jpeg' };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { mediaType: 'image', ext: 'png', mimeType: 'image/png' };
+  }
+
+  // GIF87a / GIF89a
+  const header6 = buf.subarray(0, 6).toString('ascii');
+  if (header6 === 'GIF87a' || header6 === 'GIF89a') {
+    return { mediaType: 'image', ext: 'gif', mimeType: 'image/gif' };
+  }
+
+  // RIFF container: WEBP (image) hoặc AVI (video)
+  const riffTag = buf.subarray(0, 4).toString('ascii');
+  const formatTag = buf.subarray(8, 12).toString('ascii');
+  if (riffTag === 'RIFF' && formatTag === 'WEBP') {
+    return { mediaType: 'image', ext: 'webp', mimeType: 'image/webp' };
+  }
+  if (riffTag === 'RIFF' && formatTag === 'AVI ') {
+    return { mediaType: 'video', ext: 'avi', mimeType: 'video/x-msvideo' };
+  }
+
+  // ISO Base Media File Format (MP4 / MOV): `ftyp` ở byte 4..7
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (brand === 'qt  ') {
+      return { mediaType: 'video', ext: 'mov', mimeType: 'video/quicktime' };
+    }
+    return { mediaType: 'video', ext: 'mp4', mimeType: 'video/mp4' };
+  }
+
+  // Matroska / WebM EBML header: 1A 45 DF A3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { mediaType: 'video', ext: 'webm', mimeType: 'video/webm' };
+  }
+
+  return null;
+}
 
 /**
  * 1. Gán `req.requestId` (UUID v4) và `req.effectiveDryRun`, đính kèm header `X-Request-Id`.
@@ -34,8 +104,7 @@ export function requestContextMiddleware(config) {
 /**
  * 2. CORS Allowlist chặt chẽ:
  * - Chỉ phản hồi `Access-Control-Allow-Origin` khi `Origin` nằm trong `config.CORS_ALLOWED_ORIGINS`.
- * - Nếu request gửi `Origin` không nằm trong allowlist tới API -> từ chối ngay với `403 ORIGIN_MISMATCH`
- *   (trừ các endpoint public của Meta Webhook không dùng CORS trình duyệt).
+ * - Lưu ý: Khi dựng giao diện UI sau này, bắt buộc khai báo origin của UI vào `CORS_ALLOWED_ORIGINS`.
  */
 export function corsAllowlistMiddleware(config) {
   const allowedSet = new Set(config.CORS_ALLOWED_ORIGINS);
@@ -82,9 +151,6 @@ export function corsAllowlistMiddleware(config) {
   };
 }
 
-/**
- * Helper phân tích Cookie header.
- */
 export function parseCookies(cookieHeader) {
   const out = {};
   if (typeof cookieHeader !== 'string' || !cookieHeader.trim()) {
@@ -106,9 +172,6 @@ export function parseCookies(cookieHeader) {
   return out;
 }
 
-/**
- * Tính CSRF token dẫn xuất stateless bằng HMAC-SHA256(CSRF_SERVER_SECRET, session.id).
- */
 export function deriveCsrfToken(csrfServerSecret, sessionId) {
   return crypto
     .createHmac('sha256', csrfServerSecret)
@@ -119,8 +182,7 @@ export function deriveCsrfToken(csrfServerSecret, sessionId) {
 /**
  * 3. Middleware xác thực (`requireAuth`):
  * - Nếu có mặt `Authorization: Bearer <token>`, chỉ dùng Bearer (không fallback sang Cookie).
- * - Nếu không có `Authorization`, đọc Cookie (`__Host-fb_session` khi `COOKIE_SECURE=true`, `fb_session` khi `COOKIE_SECURE=false`).
- * - Hỗ trợ注入 `sessionResolver` để tra cứu DB ở Bước (e).
+ * - Nếu không có `Authorization`, đọc Cookie (`__Host-fb_session` / `fb_session`).
  */
 export function createRequireAuth({ config, sessionResolver }) {
   return async function requireAuth(req, _res, next) {
@@ -174,9 +236,6 @@ export function createRequireAuth({ config, sessionResolver }) {
   };
 }
 
-/**
- * Trích xuất origin từ header `Origin` hoặc `Referer`.
- */
 export function extractRequestOrigin(req) {
   if (typeof req.headers.origin === 'string' && req.headers.origin.trim() !== '') {
     return req.headers.origin.trim();
@@ -193,10 +252,6 @@ export function extractRequestOrigin(req) {
 
 /**
  * 4. Middleware kiểm tra CSRF & Origin (`requireCsrfAndOrigin`)
- * - Khi request xác thực qua `cookie` và phương thức thuộc nhóm thay đổi trạng thái (`POST`, `PUT`, `PATCH`, `DELETE`):
- *   1) Bắt buộc có `Origin` hoặc `Referer` khớp `CORS_ALLOWED_ORIGINS` (thiếu cả hai -> `403 ORIGIN_REQUIRED`).
- *   2) Bắt buộc có header `X-CSRF-Token` khớp `HMAC(CSRF_SERVER_SECRET, session.id)` qua `timingSafeEqual`.
- * - Khi request xác thực qua `bearer`: bỏ qua kiểm tra Cookie CSRF.
  */
 export function createRequireCsrfAndOrigin(config) {
   const allowedOrigins = new Set(config.CORS_ALLOWED_ORIGINS);
@@ -255,18 +310,60 @@ export function createRequireCsrfAndOrigin(config) {
 }
 
 /**
- * 5. Middleware giới hạn tần suất (Rate Limiter theo bucket + key)
+ * 5. Rate Limiter trong RAM có dọn dẹp định kỳ + giới hạn maxBuckets (Khung tạm đơn tiến trình cho Bước d).
+ * Lưu ý kiến trúc:
+ * - Chống brute-force đăng nhập & giới hạn dùng chung đa tiến trình (API/Worker) được lưu trên PostgreSQL (`auth_login_throttles`, cài đặt ở Bước e).
+ * - Hỗ trợ `keyBy: 'ip'` (đặt TRƯỚC `requireAuth` để chặn quét endpoint / token sai) và `keyBy: 'user_or_ip'` (đặt sau `requireAuth`).
  */
-export function createRateLimiter({ bucket, maxRequests = 60, windowMs = 60_000 }) {
+export function createRateLimiter({
+  bucket,
+  maxRequests = 60,
+  windowMs = 60_000,
+  keyBy = 'user_or_ip',
+  cleanupIntervalMs = 60_000,
+  maxBuckets = 10_000,
+  nowFn = () => Date.now(),
+}) {
   const counters = new Map();
 
-  return function rateLimiterMiddleware(req, res, next) {
-    const now = Date.now();
-    const subject = req.user?.id || req.ip || 'anonymous';
+  function pruneExpired(now = nowFn()) {
+    let removed = 0;
+    for (const [k, v] of counters.entries()) {
+      if (v.expiresAt <= now) {
+        counters.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  const timer =
+    cleanupIntervalMs > 0
+      ? setInterval(() => {
+          pruneExpired();
+        }, cleanupIntervalMs)
+      : null;
+
+  if (timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  function rateLimiterMiddleware(req, res, next) {
+    const now = nowFn();
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const subject = keyBy === 'ip' ? ip : req.user?.id || ip;
     const key = `${bucket}:${subject}`;
 
     let entry = counters.get(key);
     if (!entry || entry.expiresAt <= now) {
+      if (counters.size >= maxBuckets) {
+        pruneExpired(now);
+        while (counters.size >= maxBuckets) {
+          const oldestKey = counters.keys().next().value;
+          if (!oldestKey) break;
+          counters.delete(oldestKey);
+        }
+      }
       entry = { count: 0, expiresAt: now + windowMs };
       counters.set(key, entry);
     }
@@ -285,11 +382,22 @@ export function createRateLimiter({ bucket, maxRequests = 60, windowMs = 60_000 
     }
 
     return next();
+  }
+
+  rateLimiterMiddleware.pruneExpired = pruneExpired;
+  rateLimiterMiddleware.getBucketCount = () => counters.size;
+  rateLimiterMiddleware.stop = () => {
+    if (timer) {
+      clearInterval(timer);
+    }
+    counters.clear();
   };
+
+  return rateLimiterMiddleware;
 }
 
 /**
- * 6. Middleware kiểm tra vai trò (`requireRole`) và quyền trên Page (`requirePermission`).
+ * 6. Middleware kiểm tra vai trò (`requireRole`) và quyền trên Page (`requireAnyPagePermission`).
  */
 export function requireRole(...allowedRoles) {
   const roleSet = new Set(allowedRoles);
@@ -330,23 +438,174 @@ export function requireAnyPagePermission(flagName = 'can_create_post') {
 }
 
 /**
- * 7. Middleware `multer` (chỉ chạy SAU Auth -> CSRF/Origin -> Rate Limit -> Quyền).
+ * 7a. Giới hạn số lượng upload media đồng thời (chống cạn kiệt đĩa/FD khi nhiều client upload 200MB cùng lúc).
  */
+export function createUploadConcurrencyLimiter(maxConcurrent = 4) {
+  let activeUploads = 0;
+
+  function limiter(req, res, next) {
+    if (activeUploads >= maxConcurrent) {
+      res.setHeader('Retry-After', '5');
+      return next(
+        new AppError(
+          429,
+          'UPLOAD_CONCURRENCY_LIMIT',
+          `Hệ thống đang xử lý tối đa ${maxConcurrent} lượt upload đồng thời, vui lòng thử lại sau`
+        )
+      );
+    }
+
+    activeUploads += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      activeUploads = Math.max(0, activeUploads - 1);
+    };
+
+    res.once('finish', release);
+    res.once('close', release);
+    return next();
+  }
+
+  limiter.getActiveCount = () => activeUploads;
+  return limiter;
+}
+
+/**
+ * 7b. Middleware `multer` sử dụng `diskStorage` lưu file tạm ra đĩa (thư mục `MEDIA_STORAGE_DIR/tmp`, ngoài `public`),
+ * tuyệt đối không giữ buffer 200MB trên RAM.
+ */
+export function getMediaTempDir(config) {
+  return path.resolve(config.MEDIA_STORAGE_DIR, 'tmp');
+}
+
 export function createMediaUploadMulter(config) {
-  const maxBytes = Math.max(config.MAX_IMAGE_SIZE_BYTES, config.MAX_VIDEO_SIZE_BYTES);
-  const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: {
-      fileSize: maxBytes,
-      files: 1,
+  const tempDir = getMediaTempDir(config);
+  fs.mkdirSync(tempDir, { recursive: true });
+
+  const storage = multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdir(tempDir, { recursive: true }, (err) => cb(err, tempDir));
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `upload_${crypto.randomUUID()}.tmp`);
     },
   });
-  return upload.single('file');
+
+  const maxUploadBytes = Math.max(config.MAX_IMAGE_SIZE_BYTES, config.MAX_VIDEO_SIZE_BYTES);
+  const upload = multer({
+    storage,
+    limits: {
+      fileSize: maxUploadBytes,
+      files: 1,
+    },
+  }).single('file');
+
+  return function runDiskUpload(req, res, next) {
+    upload(req, res, (err) => {
+      // Dọn file tạm nếu client ngắt kết nối sớm trước khi hoàn tất phản hồi
+      const cleanupOnDisconnect = () => {
+        if (req.file?.path && !req.mediaFilePersisted) {
+          void safeUnlinkTempFile(req.file.path);
+        }
+      };
+      req.once('aborted', cleanupOnDisconnect);
+      res.once('close', () => {
+        if (!res.writableFinished) {
+          cleanupOnDisconnect();
+        }
+      });
+
+      if (err) {
+        if (req.file?.path && !req.mediaFilePersisted) {
+          void safeUnlinkTempFile(req.file.path).finally(() => next(err));
+          return;
+        }
+        return next(err);
+      }
+      return next();
+    });
+  };
+}
+
+/**
+ * 7c. Đọc magic bytes từ file tạm trên đĩa, áp dụng giới hạn dung lượng RIÊNG cho ảnh (`MAX_IMAGE_SIZE_BYTES`)
+ * và video (`MAX_VIDEO_SIZE_BYTES`). Tự động xóa file tạm ngay nếu sai định dạng hoặc vượt dung lượng.
+ */
+export function createVerifyMediaMagicBytesAndLimits(config) {
+  return async function verifyMediaMagicBytesAndLimits(req, _res, next) {
+    if (!req.file?.path) {
+      return next(
+        new AppError(400, 'VALIDATION_ERROR', 'Thiếu trường file upload (field: file)')
+      );
+    }
+
+    const tempPath = req.file.path;
+    let fh;
+    try {
+      const headerBuf = Buffer.alloc(32);
+      fh = await fs.promises.open(tempPath, 'r');
+      const { bytesRead } = await fh.read(headerBuf, 0, 32, 0);
+      await fh.close();
+      fh = undefined;
+
+      const detected = detectMediaTypeFromMagicBytes(headerBuf.subarray(0, bytesRead));
+      if (!detected) {
+        await safeUnlinkTempFile(tempPath);
+        throw new AppError(
+          400,
+          'INVALID_MEDIA_TYPE',
+          'Định dạng file thực tế (magic bytes) không phải ảnh hoặc video hợp lệ'
+        );
+      }
+
+      if (
+        detected.mediaType === 'image' &&
+        req.file.size > config.MAX_IMAGE_SIZE_BYTES
+      ) {
+        await safeUnlinkTempFile(tempPath);
+        throw new AppError(
+          413,
+          'IMAGE_TOO_LARGE',
+          `Dung lượng ảnh (${req.file.size} bytes) vượt quá giới hạn ${config.MAX_IMAGE_SIZE_BYTES} bytes`
+        );
+      }
+
+      if (
+        detected.mediaType === 'video' &&
+        req.file.size > config.MAX_VIDEO_SIZE_BYTES
+      ) {
+        await safeUnlinkTempFile(tempPath);
+        throw new AppError(
+          413,
+          'VIDEO_TOO_LARGE',
+          `Dung lượng video (${req.file.size} bytes) vượt quá giới hạn ${config.MAX_VIDEO_SIZE_BYTES} bytes`
+        );
+      }
+
+      req.validatedMedia = {
+        tempPath,
+        sizeBytes: req.file.size,
+        mediaType: detected.mediaType,
+        ext: detected.ext,
+        mimeType: detected.mimeType,
+      };
+
+      return next();
+    } catch (err) {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
+      await safeUnlinkTempFile(tempPath);
+      return next(err);
+    }
+  };
 }
 
 /**
  * Chuỗi middleware chuẩn cho endpoint upload media theo đúng thứ tự bắt buộc:
- *   auth → CSRF/Origin → rate limit → quyền → multer
+ *   auth → CSRF/Origin → rate limit → quyền → concurrency limit → multer (diskStorage) → magic bytes & size check
  */
 export function createProtectedMediaUploadChain({
   config,
@@ -358,13 +617,12 @@ export function createProtectedMediaUploadChain({
     createRequireCsrfAndOrigin(config),
     createRateLimiter({ bucket: 'media_upload', maxRequests: rateLimitMax, windowMs: 60_000 }),
     requireAnyPagePermission('can_create_post'),
+    createUploadConcurrencyLimiter(config.MAX_CONCURRENT_UPLOADS),
     createMediaUploadMulter(config),
+    createVerifyMediaMagicBytesAndLimits(config),
   ];
 }
 
-/**
- * Middleware xử lý lỗi 404 Not Found.
- */
 export function notFoundHandler(req, _res, next) {
   next(
     new AppError(
@@ -376,8 +634,7 @@ export function notFoundHandler(req, _res, next) {
 }
 
 /**
- * Middleware xử lý lỗi tập trung — đảm bảo mọi lỗi đều trả về định dạng chuẩn:
- * `{ ok: false, dry_run, request_id, error: { code, message, details? } }`
+ * Middleware xử lý lỗi tập trung — dọn file tạm upload nếu còn tồn tại và trả định dạng chuẩn.
  */
 export function errorHandler(err, req, res, _next) {
   const dryRun =
@@ -386,7 +643,10 @@ export function errorHandler(err, req, res, _next) {
       : Boolean(req.serverDryRun ?? true);
   const requestId = req.requestId || crypto.randomUUID();
 
-  // Xử lý lỗi kích thước file từ multer
+  if (req.file?.path && !req.mediaFilePersisted) {
+    void safeUnlinkTempFile(req.file.path);
+  }
+
   if (err && err.name === 'MulterError') {
     const isSizeError = err.code === 'LIMIT_FILE_SIZE';
     const statusCode = isSizeError ? 413 : 400;
@@ -401,7 +661,6 @@ export function errorHandler(err, req, res, _next) {
     );
   }
 
-  // Xử lý lỗi JSON body quá lớn hoặc JSON cú pháp sai từ express.json()
   if (err && err.type === 'entity.too.large') {
     return res.status(413).json(
       buildErrorBody({

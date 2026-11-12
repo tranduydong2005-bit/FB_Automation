@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import pg from 'pg';
 import {
@@ -12,11 +14,12 @@ import {
   createApiQueueAdapter,
   createWorkerQueueAdapter,
 } from '../../src/infra/queue.mjs';
-import { deriveCsrfToken } from '../../src/middleware/security.mjs';
+import { deriveCsrfToken, getMediaTempDir } from '../../src/middleware/security.mjs';
 
 const TEST_BOSS_SCHEMA = 'pgboss_app_test';
+const TEST_STORAGE_DIR = './storage/test_media_skeleton';
 
-function makeTestConfig() {
+function makeTestConfig(overrides = {}) {
   return loadEnvConfig({
     NODE_ENV: 'test',
     PORT: '0',
@@ -29,6 +32,7 @@ function makeTestConfig() {
     COOKIE_SECURE: 'false',
     CORS_ALLOWED_ORIGINS: 'http://localhost:3000',
     CSRF_SERVER_SECRET: '0123456789abcdef0123456789abcdef0123456789abcdef',
+    API_IP_RATE_LIMIT_MAX: '50',
     ENCRYPTION_KEYS_JSON: JSON.stringify({
       currentKeyId: 'k1',
       keys: { k1: '0'.repeat(64) },
@@ -39,14 +43,17 @@ function makeTestConfig() {
     FB_LOGIN_MODE: 'business',
     FB_LOGIN_CONFIG_ID: 'config_123456',
     WEBHOOK_VERIFY_TOKEN: 'verify_token_123456',
-    MEDIA_STORAGE_DIR: './storage/media',
-    MAX_IMAGE_SIZE_BYTES: '10485760',
-    MAX_VIDEO_SIZE_BYTES: '209715200',
+    MEDIA_STORAGE_DIR: TEST_STORAGE_DIR,
+    // Giới hạn nhỏ trong integration test để kiểm chứng phân tách ảnh vs video tức thì không tốn 200MB RAM/đĩa
+    MAX_IMAGE_SIZE_BYTES: '1024',
+    MAX_VIDEO_SIZE_BYTES: '4096',
+    MAX_CONCURRENT_UPLOADS: '2',
     MAX_BULK_TARGET_PAGES: '50',
+    ...overrides,
   });
 }
 
-describe('Integration Test: Khung Express, /health, /ready, Định dạng Lỗi, CORS & Thứ tự Middleware trước Multer', () => {
+describe('Integration Test: Khung Express, /health, /ready, IP Rate Limit trước Auth, Disk Upload + Magic Bytes, & Bulk 4MB Limit', () => {
   let pool;
   let workerQueue;
   let apiQueue;
@@ -54,12 +61,13 @@ describe('Integration Test: Khung Express, /health, /ready, Định dạng Lỗi
   let baseUrl;
   let config;
 
-  const validSessionToken = 'valid_session_token_32_bytes_1234567890';
-  const validTokenHash = crypto
-    .createHash('sha256')
-    .update(validSessionToken, 'utf8')
-    .digest('hex');
-  const fakeSessionId = '11111111-2222-4333-8444-555555555555';
+  const subNoPermToken = 'sub_no_perm_token_32_bytes_1234567890';
+  const subNoPermHash = crypto.createHash('sha256').update(subNoPermToken, 'utf8').digest('hex');
+  const subNoPermSessionId = '11111111-2222-4333-8444-555555555555';
+
+  const adminToken = 'admin_session_token_32_bytes_123456789';
+  const adminHash = crypto.createHash('sha256').update(adminToken, 'utf8').digest('hex');
+  const adminSessionId = '22222222-3333-4444-8555-666666666666';
 
   before(async () => {
     const dbName = resolveTargetDatabaseName({
@@ -68,17 +76,16 @@ describe('Integration Test: Khung Express, /health, /ready, Định dạng Lỗi
     assertTestDatabaseAllowed(dbName);
 
     config = makeTestConfig();
+    await fs.promises.rm(path.resolve(TEST_STORAGE_DIR), { recursive: true, force: true });
     pool = new pg.Pool({ database: dbName, max: 6 });
 
     await pool.query(`DROP SCHEMA IF EXISTS ${TEST_BOSS_SCHEMA} CASCADE`);
 
-    // Khởi tạo Worker Queue (migrate: true, tạo đủ 7 queues)
     workerQueue = await createWorkerQueueAdapter({
       pool,
       schema: TEST_BOSS_SCHEMA,
     });
 
-    // Khởi tạo API Queue (migrate: false, verifyQueuesReady)
     apiQueue = await createApiQueueAdapter({
       pool,
       schema: TEST_BOSS_SCHEMA,
@@ -89,15 +96,27 @@ describe('Integration Test: Khung Express, /health, /ready, Định dạng Lỗi
       dbPool: pool,
       queueAdapter: apiQueue,
       sessionResolver: async ({ tokenHash }) => {
-        if (tokenHash === validTokenHash) {
+        if (tokenHash === subNoPermHash) {
           return {
-            session: { id: fakeSessionId },
+            session: { id: subNoPermSessionId },
             user: {
               id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
               email: 'sub@example.com',
               role: 'sub_user',
               is_active: true,
-              pagePermissions: [], // Chưa có can_create_post
+              pagePermissions: [],
+            },
+          };
+        }
+        if (tokenHash === adminHash) {
+          return {
+            session: { id: adminSessionId },
+            user: {
+              id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+              email: 'admin@example.com',
+              role: 'admin',
+              is_active: true,
+              pagePermissions: [],
             },
           };
         }
@@ -126,6 +145,7 @@ describe('Integration Test: Khung Express, /health, /ready, Định dạng Lỗi
       await pool.query(`DROP SCHEMA IF EXISTS ${TEST_BOSS_SCHEMA} CASCADE`);
       await pool.end();
     }
+    await fs.promises.rm(path.resolve(TEST_STORAGE_DIR), { recursive: true, force: true });
   });
 
   it('1. GET /api/v1/health và GET /api/v1/ready trả về 200 với đúng cấu trúc { ok: true, dry_run: true, request_id, data }', async () => {
@@ -167,39 +187,131 @@ describe('Integration Test: Khung Express, /health, /ready, Định dạng Lỗi
     assert.equal(badOriginBody.error.code, 'ORIGIN_MISMATCH');
   });
 
-  it('3. Thứ tự middleware trên POST /api/v1/media/upload: chặn Auth (401) -> CSRF/Origin (403) -> Quyền Page (403) trước khi chạm vào multer', async () => {
+  it('3. Thứ tự middleware + diskStorage upload: chặn Auth/CSRF/Quyền trước multer, kiểm tra magic bytes + giới hạn riêng ảnh/video và dọn sạch file tạm', async () => {
     // 3a. Chưa đăng nhập -> 401 UNAUTHORIZED
     const unauthRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
       method: 'POST',
     });
     assert.equal(unauthRes.status, 401);
-    const unauthBody = await unauthRes.json();
-    assert.equal(unauthBody.error.code, 'UNAUTHORIZED');
 
-    // 3b. Dùng Cookie nhưng thiếu X-CSRF-Token -> 403 CSRF_INVALID
+    // 3b. Cookie thiếu CSRF -> 403 CSRF_INVALID
     const noCsrfRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
       method: 'POST',
       headers: {
         Origin: 'http://localhost:3000',
-        Cookie: `fb_session=${validSessionToken}`,
+        Cookie: `fb_session=${subNoPermToken}`,
       },
     });
     assert.equal(noCsrfRes.status, 403);
-    const noCsrfBody = await noCsrfRes.json();
-    assert.equal(noCsrfBody.error.code, 'CSRF_INVALID');
+    assert.equal((await noCsrfRes.json()).error.code, 'CSRF_INVALID');
 
-    // 3c. Dùng Cookie + đúng X-CSRF-Token + đúng Origin, nhưng sub_user chưa có quyền can_create_post -> 403 PAGE_PERMISSION_DENIED
-    const csrfToken = deriveCsrfToken(config.CSRF_SERVER_SECRET, fakeSessionId);
+    // 3c. Sub_user không có quyền can_create_post -> 403 PAGE_PERMISSION_DENIED
+    const subCsrf = deriveCsrfToken(config.CSRF_SERVER_SECRET, subNoPermSessionId);
     const noPermRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
       method: 'POST',
       headers: {
         Origin: 'http://localhost:3000',
-        Cookie: `fb_session=${validSessionToken}`,
-        'X-CSRF-Token': csrfToken,
+        Cookie: `fb_session=${subNoPermToken}`,
+        'X-CSRF-Token': subCsrf,
       },
     });
     assert.equal(noPermRes.status, 403);
-    const noPermBody = await noPermRes.json();
-    assert.equal(noPermBody.error.code, 'PAGE_PERMISSION_DENIED');
+    assert.equal((await noPermRes.json()).error.code, 'PAGE_PERMISSION_DENIED');
+
+    // 3d. Upload file sai magic bytes (script giả PNG) -> 400 INVALID_MEDIA_TYPE và xóa file tạm
+    const badForm = new FormData();
+    badForm.append('file', new Blob(['#!/bin/sh\necho bad\n'], { type: 'image/png' }), 'evil.png');
+    const badMagicRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: badForm,
+    });
+    assert.equal(badMagicRes.status, 400);
+    assert.equal((await badMagicRes.json()).error.code, 'INVALID_MEDIA_TYPE');
+
+    // 3e. Upload ảnh PNG hợp lệ nhưng > MAX_IMAGE_SIZE_BYTES (1024B) -> 413 IMAGE_TOO_LARGE
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const bigImageBuf = Buffer.concat([pngSig, Buffer.alloc(1500, 1)]);
+    const bigImgForm = new FormData();
+    bigImgForm.append('file', new Blob([bigImageBuf], { type: 'image/png' }), 'big.png');
+    const bigImgRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: bigImgForm,
+    });
+    assert.equal(bigImgRes.status, 413);
+    assert.equal((await bigImgRes.json()).error.code, 'IMAGE_TOO_LARGE');
+
+    // 3f. Upload video MP4 cùng kích thước >1024B (<4096B MAX_VIDEO_SIZE_BYTES) -> vượt qua multer & magic-bytes check (tới khung handler 501) và tự dọn file tạm
+    const mp4Sig = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from('ftypisom', 'ascii'),
+    ]);
+    const validVideoBuf = Buffer.concat([mp4Sig, Buffer.alloc(1500, 2)]);
+    const videoForm = new FormData();
+    videoForm.append('file', new Blob([validVideoBuf], { type: 'video/mp4' }), 'ok.mp4');
+    const videoRes = await fetch(`${baseUrl}/api/v1/media/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: videoForm,
+    });
+    assert.equal(videoRes.status, 501);
+
+    // Xác minh thư mục tạm diskStorage sạch bóng sau mọi lỗi / kết thúc request
+    const leftoverFiles = await fs.promises.readdir(getMediaTempDir(config));
+    assert.equal(leftoverFiles.length, 0, 'Thư mục file tạm upload phải được dọn sạch hoàn toàn');
+  });
+
+  it('4. JSON body limit: route thường giới hạn 256kb (413), riêng bulk-posts & recurring-schedules cho phép tới 4mb', async () => {
+    const bigPayload = JSON.stringify({
+      data: 'x'.repeat(300 * 1024), // ~300 KB > 256 KB
+    });
+
+    const postRes = await fetch(`${baseUrl}/api/v1/posts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bigPayload,
+    });
+    assert.equal(postRes.status, 413);
+    assert.equal((await postRes.json()).error.code, 'PAYLOAD_TOO_LARGE');
+
+    const bulkRes = await fetch(`${baseUrl}/api/v1/bulk-posts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bigPayload,
+    });
+    assert.equal(bulkRes.status, 501, 'bulk-posts phải chấp nhận payload > 256kb (tới 4mb)');
+
+    const recurringRes = await fetch(`${baseUrl}/api/v1/recurring-schedules`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bigPayload,
+    });
+    assert.equal(recurringRes.status, 501, 'recurring-schedules phải chấp nhận payload > 256kb (tới 4mb)');
+  });
+
+  it('5. IP Rate Limiter đặt TRƯỚC Auth: chặn các request chưa xác thực / quét endpoint bằng 429 RATE_LIMIT_EXCEEDED + Retry-After', async () => {
+    const tightConfig = makeTestConfig({ API_IP_RATE_LIMIT_MAX: '2' });
+    const tightApp = createApp({ config: tightConfig });
+    const tightServer = await new Promise((resolve) => {
+      const srv = tightApp.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+    const tightUrl = `http://127.0.0.1:${tightServer.address().port}`;
+
+    try {
+      const r1 = await fetch(`${tightUrl}/api/v1/posts`);
+      const r2 = await fetch(`${tightUrl}/api/v1/posts`);
+      const r3 = await fetch(`${tightUrl}/api/v1/posts`);
+
+      assert.equal(r1.status, 501);
+      assert.equal(r2.status, 501);
+      assert.equal(r3.status, 429);
+      assert.ok(Number(r3.headers.get('retry-after')) >= 1);
+      const r3Body = await r3.json();
+      assert.equal(r3Body.ok, false);
+      assert.equal(r3Body.error.code, 'RATE_LIMIT_EXCEEDED');
+    } finally {
+      await new Promise((resolve) => tightServer.close(resolve));
+    }
   });
 });

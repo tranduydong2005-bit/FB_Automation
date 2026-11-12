@@ -141,6 +141,7 @@ export const EnvConfigSchema = z
 
     SESSION_ABSOLUTE_TTL_SEC: z.coerce.number().int().min(300).max(2592000).default(86400),
     SESSION_IDLE_TTL_SEC: z.coerce.number().int().min(60).max(604800).default(7200),
+    API_IP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(10000).default(300),
 
     ENCRYPTION_KEYS_JSON: EncryptionKeysSchema,
 
@@ -163,7 +164,15 @@ export const EnvConfigSchema = z
       .trim()
       .min(8, 'WEBHOOK_VERIFY_TOKEN tối thiểu 8 ký tự'),
 
-    MEDIA_STORAGE_DIR: z.string().trim().min(1).default('./storage/media'),
+    MEDIA_STORAGE_DIR: z
+      .string()
+      .trim()
+      .min(1)
+      .default('./storage/media')
+      .refine(
+        (dir) => !/(?:^|[\\/])public(?:[\\/]|$)/i.test(dir),
+        'MEDIA_STORAGE_DIR bắt buộc nằm ngoài thư mục public'
+      ),
     MAX_IMAGE_SIZE_BYTES: z.coerce
       .number()
       .int()
@@ -176,6 +185,7 @@ export const EnvConfigSchema = z
       .min(1024)
       .max(1073741824)
       .default(209715200),
+    MAX_CONCURRENT_UPLOADS: z.coerce.number().int().min(1).max(32).default(4),
     MAX_BULK_TARGET_PAGES: z.coerce.number().int().min(1).max(50).default(50),
   })
   .superRefine((cfg, ctx) => {

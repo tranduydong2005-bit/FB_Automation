@@ -11,6 +11,8 @@ Hệ thống quản lý nhiều Facebook Page của một tài khoản chính v�
 - DRY_RUN=true là mặc định; chỉ server mới được bật đăng thật.
 - Dedup và quota luôn kèm is_dry_run = FALSE.
 - Quy tắc xóa: chỉ xóa cứng nháp/bài hủy chưa đăng; còn lại đánh dấu trạng thái.
+- JSON body limit: `256kb` cho route thường; `4mb` riêng cho `/api/v1/bulk-posts` và `/api/v1/recurring-schedules`.
+- Media upload: dùng `multer.diskStorage` vào `MEDIA_STORAGE_DIR/tmp` ngoài `public`, áp giới hạn riêng theo magic bytes (`10MB` ảnh / `200MB` video), giới hạn upload đồng thời.
 
 ## Quy tắc cho agent
 - Không đọc, in hay ghi log .env hoặc token.

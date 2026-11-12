@@ -249,7 +249,7 @@ Tài liệu này định nghĩa chi tiết toàn bộ REST API của hệ thốn
 ### 2.5. Bảo mật Media: Thứ tự Middleware trước `multer`, Chống SSRF cho `from-url` & Đường dẫn tương đối
 1. **Thứ tự Middleware cho `POST /api/v1/media/upload`:**
    - Chuỗi middleware bắt buộc chạy theo đúng thứ tự:
-     `requireAuth` → `requireCsrfAndOrigin` (nếu dùng Cookie) → `rateLimiter('media_upload')` → `requireAnyPageCreatePermission` → `multer` (streaming, giới hạn `10 MB` cho ảnh / `200 MB` cho video) → `verifyMagicBytesAndMove`.
+     `apiIpRateLimiter` (theo IP trước Auth) → `requireAuth` → `requireCsrfAndOrigin` (nếu dùng Cookie) → `rateLimiter('media_upload')` → `requireAnyPageCreatePermission` → `uploadConcurrencyLimiter` → `multer` (`diskStorage` lưu file tạm vào `MEDIA_STORAGE_DIR/tmp` ngoài `public`, không giữ RAM) → `verifyMagicBytesAndSizeLimits` (đọc magic bytes, áp giới hạn riêng `10 MB` cho ảnh / `200 MB` cho video, dọn file tạm ngay khi lỗi hoặc ngắt kết nối) → `moveToFinalUuidPath`.
    - Tuyệt đối không để request chưa xác thực hoặc sai CSRF chạm vào `multer`.
 2. **Chống SSRF nhiều lớp cho `POST /api/v1/media/from-url`:**
    - Chỉ chấp nhận URL có scheme `https:`, cổng mặc định `443`, không chứa thông tin đăng nhập (`username`/`password`).
@@ -441,6 +441,7 @@ Job định kỳ `cleanup-expired` (chạy mỗi giờ, xóa theo lô `LIMIT 100
 
 - **Giới hạn kích thước Request Body:**
   - Các endpoint JSON thông thường (`/api/v1/*`): `express.json({ limit: '256kb' })`.
+  - Riêng `/api/v1/bulk-posts` và `/api/v1/recurring-schedules`: `express.json({ limit: '4mb' })` (đủ chứa `page_variants` tối đa `50 Page × 63.206 ký tự`).
   - Endpoint Webhook (`POST /api/v1/webhooks/facebook*`): `express.raw({ type: 'application/json', limit: '1mb' })`.
 - **Tuyệt đối không dùng `z.coerce.boolean()` cho query string:** Vì trong JavaScript `Boolean("false") === true`, mọi tham số boolean trên query string đều phải dùng `StrictQueryBooleanSchema = z.enum(['true', 'false']).transform((v) => v === 'true')`.
 

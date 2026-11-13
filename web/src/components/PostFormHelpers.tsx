@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Check, Film, FolderKanban, Image as ImageIcon, RefreshCw, Search, X } from 'lucide-react';
+import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { Check, Film, FolderKanban, Image as ImageIcon, RefreshCw, Search, Upload, X } from 'lucide-react';
 import { ApiError, mediaApi, pageGroupsApi, pagesApi } from '../lib/api';
 import type { FbPage, MediaAsset, PageGroup, PostType } from '../types/api';
 import { formatBytes, getPageStatusBadge, StatusBadge } from './StatusBadge';
@@ -151,6 +151,9 @@ export function validatePostContentClient({
   return null;
 }
 
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
+
 export function MediaPickerSection({
   postType,
   selectedIds,
@@ -167,6 +170,9 @@ export function MediaPickerSection({
   onChange: (nextIds: string[]) => void;
 }) {
   const [search, setSearch] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const expectedMediaType =
     postType === 'video' ? 'video' : postType === 'photo' || postType === 'multi_photo' ? 'image' : null;
@@ -187,6 +193,54 @@ export function MediaPickerSection({
   }
 
   const maxAllowed = postType === 'multi_photo' ? 10 : 1;
+  const acceptAttr =
+    postType === 'video' ? 'video/mp4,video/quicktime,video/webm' : 'image/jpeg,image/png,image/webp,image/gif';
+
+  async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setUploadError(null);
+    const maxBytes = postType === 'video' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    const maxLabel = postType === 'video' ? '200 MB' : '10 MB';
+
+    for (const file of files) {
+      if (file.size > maxBytes) {
+        setUploadError(`Tệp "${file.name}" vượt quá dung lượng tối đa (${maxLabel}).`);
+        return;
+      }
+    }
+
+    setUploading(true);
+    const uploadedIds: string[] = [];
+    try {
+      for (const file of files) {
+        const res = await mediaApi.upload(file);
+        uploadedIds.push(res.data.media.id);
+      }
+
+      await Promise.resolve(onRefresh());
+
+      if (uploadedIds.length > 0) {
+        if (maxAllowed === 1) {
+          onChange([uploadedIds[uploadedIds.length - 1]]);
+        } else {
+          const merged = [...selectedIds];
+          for (const id of uploadedIds) {
+            if (!merged.includes(id) && merged.length < maxAllowed) {
+              merged.push(id);
+            }
+          }
+          onChange(merged);
+        }
+      }
+    } catch (err) {
+      setUploadError(formatApiError(err, 'Không thể tải tệp lên từ máy'));
+    } finally {
+      setUploading(false);
+    }
+  }
 
   function toggleMedia(id: string) {
     if (selectedIds.includes(id)) {
@@ -214,16 +268,41 @@ export function MediaPickerSection({
               : 'Chỉ hiển thị media loại ảnh (image) đang ở trạng thái ready.'}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Làm mới kho Media
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={acceptAttr}
+            multiple={postType === 'multi_photo'}
+            onChange={(e) => void handleFileChange(e)}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading}
+            className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+          >
+            <Upload className={`h-3.5 w-3.5 ${uploading ? 'animate-pulse' : ''}`} />
+            {uploading ? 'Đang tải lên...' : 'Tải từ máy'}
+          </button>
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading || uploading}
+            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Làm mới kho Media
+          </button>
+        </div>
       </div>
+
+      {uploadError && (
+        <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700">
+          {uploadError}
+        </div>
+      )}
 
       <div className="relative">
         <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-slate-400" />

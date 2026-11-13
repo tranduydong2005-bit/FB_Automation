@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Eye,
   Film,
+  FlaskConical,
   Globe,
   Image as ImageIcon,
   Layers,
@@ -15,6 +16,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  X,
   XCircle,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -39,7 +41,7 @@ import {
   StatusBadge,
 } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
-import { ApiError, bulkPostsApi, postsApi } from '../lib/api';
+import { ApiError, bulkPostsApi, pagesApi, postsApi } from '../lib/api';
 import type {
   FbPage,
   MediaAsset,
@@ -47,6 +49,7 @@ import type {
   PostDto,
   PostTargetDto,
   PostType,
+  QuotaToday,
   ScheduleMode,
 } from '../types/api';
 
@@ -106,7 +109,7 @@ export function BulkPostsPage() {
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
   const [pageVariants, setPageVariants] = useState<Record<string, string>>({});
 
-  const [mode, setMode] = useState<BulkModeOption>('immediate');
+  const [mode, setMode] = useState<BulkModeOption>('internal');
   const [scheduledLocalAt, setScheduledLocalAt] = useState(() =>
     toVnDatetimeLocalInput(new Date(Date.now() + 20 * 60 * 1000))
   );
@@ -120,6 +123,14 @@ export function BulkPostsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorDetailsJson, setErrorDetailsJson] = useState<string | null>(null);
+
+  // P0: Review modal, LIVE confirmation & quota/dedup pre-check
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const [reviewForcedDryRun, setReviewForcedDryRun] = useState(false);
+  const [reviewConfirmText, setReviewConfirmText] = useState('');
+  const [reviewCheckLoading, setReviewCheckLoading] = useState(false);
+  const [quotaByPageId, setQuotaByPageId] = useState<Record<string, QuotaToday>>({});
+  const [recentRealPosts, setRecentRealPosts] = useState<PostDto[]>([]);
 
   // Campaign tracking & history
   const [recentCampaigns, setRecentCampaigns] = useState<PostDto[]>([]);
@@ -274,32 +285,124 @@ export function BulkPostsPage() {
     }
   }
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setErrorMsg(null);
-    setErrorDetailsJson(null);
-    setCampaignFeedback(null);
-    setCampaignError(null);
-
+  const submitBlockReasons = useMemo(() => {
+    const reasons: string[] = [];
     const contentErr = validatePostContentClient({
       postType,
       baseMessage,
       linkUrl,
       mediaAssetIds,
     });
-    if (contentErr) {
-      setErrorMsg(contentErr);
+    if (contentErr) reasons.push(contentErr);
+
+    if (resolvedUniquePageIds.length === 0) {
+      reasons.push('Chưa chọn Page hoặc Nhóm Page đích.');
+    } else if (resolvedUniquePageIds.length > 50) {
+      reasons.push(
+        `Đã chọn ${resolvedUniquePageIds.length} Page, vượt quá giới hạn tối đa 50 Page mỗi lượt.`
+      );
+    }
+
+    if (mode === 'internal' || mode === 'fb_native') {
+      const scheduledIso = vnDatetimeLocalToIsoOffset(scheduledLocalAt);
+      const ms = Date.parse(scheduledIso);
+      if (!scheduledIso || Number.isNaN(ms)) {
+        reasons.push('Thời gian hẹn lịch chưa hợp lệ.');
+      } else {
+        const diffMs = ms - Date.now();
+        if (mode === 'fb_native') {
+          const maxSpanMs =
+            Math.max(0, resolvedUniquePageIds.length - 1) * staggerDelaySec * 1000 +
+            jitterMaxSec * 1000;
+          if (diffMs < 10 * 60 * 1000 || diffMs + maxSpanMs > 30 * 24 * 60 * 60 * 1000) {
+            reasons.push(
+              'Hẹn lịch Meta native cần mốc đầu >= +10 phút và mốc Page cuối <= +30 ngày.'
+            );
+          }
+        } else if (diffMs <= 30 * 1000) {
+          reasons.push('Hẹn lịch nội bộ cần thời gian lớn hơn hiện tại ít nhất 30 giây.');
+        }
+      }
+    }
+
+    return reasons;
+  }, [
+    postType,
+    baseMessage,
+    linkUrl,
+    mediaAssetIds,
+    resolvedUniquePageIds.length,
+    mode,
+    scheduledLocalAt,
+    staggerDelaySec,
+    jitterMaxSec,
+  ]);
+
+  const dryRunBlockReason =
+    mode === 'draft'
+      ? 'Chế độ Lưu nháp chưa thực hiện đăng bài nên không cần chạy thử.'
+      : submitBlockReasons[0] ?? null;
+
+  async function refreshReviewChecks(targetIds: string[]) {
+    setReviewCheckLoading(true);
+    try {
+      const quotaUpdates: Record<string, QuotaToday> = {};
+      const batchSize = 5;
+      for (let i = 0; i < targetIds.length; i += batchSize) {
+        const chunk = targetIds.slice(i, i + batchSize);
+        const results = await Promise.allSettled(chunk.map((pid) => pagesApi.getDetails(pid)));
+        results.forEach((res, idx) => {
+          if (res.status === 'fulfilled' && res.value.data.quota_today) {
+            quotaUpdates[chunk[idx]] = res.value.data.quota_today;
+          }
+        });
+      }
+      if (Object.keys(quotaUpdates).length > 0) {
+        setQuotaByPageId((prev) => ({ ...prev, ...quotaUpdates }));
+      }
+
+      if (dedupWindowHours > 0) {
+        const postsRes = await postsApi.list({ limit: 50, include_dry_run: false });
+        setRecentRealPosts(postsRes.data.items);
+      } else {
+        setRecentRealPosts([]);
+      }
+    } catch {
+      // Best-effort check trên UI; backend vẫn kiểm tra chính thức khi submit
+    } finally {
+      setReviewCheckLoading(false);
+    }
+  }
+
+  function openReviewModal(forcedDryRun: boolean) {
+    setErrorMsg(null);
+    setErrorDetailsJson(null);
+    setCampaignFeedback(null);
+    setCampaignError(null);
+
+    if (submitBlockReasons.length > 0) {
+      setErrorMsg(submitBlockReasons[0]);
+      return;
+    }
+    if (forcedDryRun && mode === 'draft') {
+      setErrorMsg('Chế độ Lưu nháp không hỗ trợ Chạy thử (dry run).');
       return;
     }
 
-    if (resolvedUniquePageIds.length === 0) {
-      setErrorMsg('Vui lòng chọn ít nhất 1 Page hoặc 1 Nhóm Page đích.');
-      return;
-    }
-    if (resolvedUniquePageIds.length > 50) {
-      setErrorMsg(
-        `Tổng số Page duy nhất (${resolvedUniquePageIds.length}) vượt quá giới hạn tối đa 50 Page mỗi lượt.`
-      );
+    setReviewForcedDryRun(forcedDryRun);
+    setReviewConfirmText('');
+    setReviewModalOpen(true);
+    void refreshReviewChecks(resolvedUniquePageIds);
+  }
+
+  async function executeCampaignSubmit(forcedDryRun: boolean) {
+    setErrorMsg(null);
+    setErrorDetailsJson(null);
+    setCampaignFeedback(null);
+    setCampaignError(null);
+
+    if (submitBlockReasons.length > 0) {
+      setErrorMsg(submitBlockReasons[0]);
       return;
     }
 
@@ -319,12 +422,14 @@ export function BulkPostsPage() {
           link_url: postType === 'link' ? linkUrl.trim() : undefined,
           media_asset_ids: mediaAssetIds,
           dedup_window_hours: dedupWindowHours,
+          ...(forcedDryRun ? { dry_run: true as const } : {}),
           targets: resolvedUniquePageIds.map((pid) =>
             filteredVariants[pid]
               ? { page_id: pid, variant_message: filteredVariants[pid] }
               : { page_id: pid }
           ),
         });
+        setReviewModalOpen(false);
         setActiveCampaign(res.data.post);
         setResultFilter('all');
         setCampaignFeedback(
@@ -334,36 +439,10 @@ export function BulkPostsPage() {
         return;
       }
 
-      let scheduledIso: string | undefined;
-      if (mode === 'internal' || mode === 'fb_native') {
-        scheduledIso = vnDatetimeLocalToIsoOffset(scheduledLocalAt);
-        const ms = Date.parse(scheduledIso);
-        if (!scheduledIso || Number.isNaN(ms)) {
-          setErrorMsg('Thời gian hẹn lịch không hợp lệ.');
-          setSubmitting(false);
-          return;
-        }
-        const diffMs = ms - Date.now();
-        if (mode === 'fb_native') {
-          const maxSpanMs =
-            Math.max(0, resolvedUniquePageIds.length - 1) * staggerDelaySec * 1000 +
-            jitterMaxSec * 1000;
-          if (
-            diffMs < 10 * 60 * 1000 ||
-            diffMs + maxSpanMs > 30 * 24 * 60 * 60 * 1000
-          ) {
-            setErrorMsg(
-              'Với fb_native, mốc đầu tiên phải >= hiện tại + 10 phút và mốc Page cuối cùng (sau khi cộng stagger + jitter) <= hiện tại + 30 ngày.'
-            );
-            setSubmitting(false);
-            return;
-          }
-        } else if (diffMs <= 30 * 1000) {
-          setErrorMsg('Với internal, scheduled_at phải lớn hơn hiện tại ít nhất 30 giây.');
-          setSubmitting(false);
-          return;
-        }
-      }
+      const scheduledIso =
+        mode === 'internal' || mode === 'fb_native'
+          ? vnDatetimeLocalToIsoOffset(scheduledLocalAt)
+          : undefined;
 
       const scheduleMode: ScheduleMode = mode;
       const res = await bulkPostsApi.create({
@@ -381,12 +460,16 @@ export function BulkPostsPage() {
         stagger_delay_sec: staggerDelaySec,
         jitter_max_sec: jitterMaxSec,
         dedup_window_hours: dedupWindowHours,
+        ...(forcedDryRun ? { dry_run: true as const } : {}),
       });
 
       const count = res.data.resolved_page_ids?.length ?? res.data.post.targets.length;
+      setReviewModalOpen(false);
       setActiveCampaign(res.data.post);
       setResultFilter('all');
-      setCampaignFeedback(`Đã khởi tạo thành công chiến dịch (${count} Page đích)!`);
+      setCampaignFeedback(
+        `Đã khởi tạo thành công chiến dịch${forcedDryRun ? ' (Chạy thử DRY RUN)' : ''} (${count} Page đích)!`
+      );
       void loadRecentCampaigns(false);
     } catch (err) {
       setErrorMsg(formatApiError(err, 'Tạo chiến dịch đăng hàng loạt thất bại'));
@@ -396,6 +479,11 @@ export function BulkPostsPage() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    openReviewModal(false);
   }
 
   const refreshActiveCampaign = useCallback(async (postId: string) => {
@@ -521,6 +609,111 @@ export function BulkPostsPage() {
       setCampaignError(errors.slice(0, 3).join('; '));
     }
   }
+
+  // Review modal computed data (per-page rendered content, quota & dedup warnings)
+  const reviewItems = useMemo(() => {
+    const cutoffMs = dedupWindowHours > 0 ? Date.now() - dedupWindowHours * 3600 * 1000 : 0;
+    const normLink = postType === 'link' ? linkUrl.trim() : '';
+    const normMediaKey = JSON.stringify(mediaAssetIds);
+
+    const draftItems = resolvedUniquePageIds.map((pid) => {
+      const page = pageMap.get(pid);
+      const customVariant = pageVariants[pid]?.trim() || '';
+      const rawText = customVariant || baseMessage.trim();
+      const renderedText = renderPreviewMessage(rawText, page).trim();
+      const quota = quotaByPageId[pid] ?? null;
+      const quotaExhausted = quota ? quota.remaining <= 0 : false;
+      const preflightIssue = page ? getPagePreflightIssue(page) : null;
+
+      let recentDuplicatePostTitle: string | null = null;
+      if (dedupWindowHours > 0 && renderedText) {
+        for (const post of recentRealPosts) {
+          if (post.post_type !== postType) continue;
+          if ((post.link_url || '').trim() !== normLink) continue;
+          if (JSON.stringify(post.media_asset_ids || []) !== normMediaKey) continue;
+
+          const matchedTarget = post.targets.find((t) => {
+            if (t.page_id !== pid || t.is_dry_run || t.status === 'cancelled') return false;
+            const ts = Date.parse(t.published_at || t.created_at);
+            if (Number.isNaN(ts) || ts < cutoffMs) return false;
+            const prevMsg = (t.rendered_message || post.base_message || '').trim();
+            return prevMsg === renderedText;
+          });
+          if (matchedTarget) {
+            recentDuplicatePostTitle = post.title || post.id.slice(0, 8);
+            break;
+          }
+        }
+      }
+
+      return {
+        pageId: pid,
+        page,
+        hasCustomVariant: Boolean(customVariant),
+        renderedText,
+        quota,
+        quotaExhausted,
+        preflightIssue,
+        recentDuplicatePostTitle,
+      };
+    });
+
+    const textCounts = new Map<string, number>();
+    for (const item of draftItems) {
+      if (item.renderedText) {
+        textCounts.set(item.renderedText, (textCounts.get(item.renderedText) || 0) + 1);
+      }
+    }
+
+    return draftItems.map((item) => ({
+      ...item,
+      batchDuplicateCount: item.renderedText ? textCounts.get(item.renderedText) || 1 : 1,
+    }));
+  }, [
+    resolvedUniquePageIds,
+    pageMap,
+    pageVariants,
+    baseMessage,
+    quotaByPageId,
+    dedupWindowHours,
+    postType,
+    linkUrl,
+    mediaAssetIds,
+    recentRealPosts,
+  ]);
+
+  const reviewQuotaExhaustedCount = useMemo(
+    () => reviewItems.filter((item) => item.quotaExhausted).length,
+    [reviewItems]
+  );
+  const reviewRecentDupCount = useMemo(
+    () => reviewItems.filter((item) => item.recentDuplicatePostTitle !== null).length,
+    [reviewItems]
+  );
+  const reviewBatchDupPageCount = useMemo(
+    () => reviewItems.filter((item) => item.batchDuplicateCount > 1).length,
+    [reviewItems]
+  );
+
+  const isLiveAction = !dryRun && mode !== 'draft';
+  const targetCount = resolvedUniquePageIds.length;
+  const primaryButtonLabel = submitting
+    ? 'Đang gửi chiến dịch...'
+    : mode === 'draft'
+      ? `Lưu nháp (${targetCount} Page)`
+      : isLiveAction
+        ? mode === 'immediate'
+          ? `Đăng ngay LIVE (${targetCount} Page)`
+          : `Hẹn lịch LIVE (${targetCount} Page)`
+        : `Chạy mô phỏng (${targetCount} Page)`;
+
+  const isReviewLiveConfirmRequired =
+    !dryRun && !reviewForcedDryRun && mode !== 'draft';
+  const expectedLiveConfirmPhrase = `ĐĂNG ${targetCount} PAGE`;
+  const reviewConfirmBlockedReason =
+    isReviewLiveConfirmRequired && reviewConfirmText.trim() !== expectedLiveConfirmPhrase
+      ? `Cần nhập chính xác "${expectedLiveConfirmPhrase}" để mở khóa nút xuất bản LIVE.`
+      : null;
 
   // Live preview computed values
   const previewPage = previewPageId ? pageMap.get(previewPageId) : undefined;
@@ -751,11 +944,16 @@ export function BulkPostsPage() {
                   onChange={(e) => setMode(e.target.value as BulkModeOption)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
                 >
-                  <option value="immediate">Đăng ngay hàng loạt (immediate)</option>
                   <option value="internal">Hẹn lịch nội bộ (internal)</option>
                   <option value="fb_native">Hẹn lịch Meta native (fb_native)</option>
                   <option value="draft">Lưu nháp nhiều Page (draft)</option>
+                  <option value="immediate">Đăng ngay hàng loạt (immediate)</option>
                 </select>
+                {mode === 'immediate' && (
+                  <p className="mt-1 text-[11px] font-medium text-amber-700">
+                    Chú ý: chế độ đăng ngay sẽ xếp hàng xuất bản lập tức sau khi bạn xác nhận.
+                  </p>
+                )}
               </div>
 
               {(mode === 'internal' || mode === 'fb_native') && (
@@ -816,28 +1014,50 @@ export function BulkPostsPage() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
-              <div className="text-slate-600">
-                Chế độ hệ thống:{' '}
-                <strong>{dryRun ? 'DRY_RUN (mô phỏng an toàn)' : 'LIVE (đăng thật)'}</strong> ·
-                Tổng Page đích: <strong>{resolvedUniquePageIds.length}/50</strong>
+            <div className="space-y-2.5 border-t border-slate-200 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-slate-600">
+                  Chế độ hệ thống:{' '}
+                  <strong className={dryRun ? 'text-amber-700' : 'text-rose-700'}>
+                    {dryRun ? 'DRY_RUN (mô phỏng an toàn)' : 'LIVE (đăng thật)'}
+                  </strong>{' '}
+                  · Tổng Page đích: <strong>{targetCount}/50</strong>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={submitting || dryRunBlockReason !== null}
+                    title={dryRunBlockReason || undefined}
+                    onClick={() => openReviewModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <FlaskConical className="h-3.5 w-3.5" />
+                    Chạy thử (dry run)
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submitting || submitBlockReasons.length > 0}
+                    title={submitBlockReasons[0] || undefined}
+                    className={`inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-xs font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      isLiveAction
+                        ? 'bg-rose-600 hover:bg-rose-700 ring-2 ring-rose-200'
+                        : 'bg-slate-900 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {primaryButtonLabel}
+                  </button>
+                </div>
               </div>
-              <button
-                type="submit"
-                disabled={
-                  submitting ||
-                  resolvedUniquePageIds.length === 0 ||
-                  resolvedUniquePageIds.length > 50
-                }
-                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                {submitting
-                  ? 'Đang gửi chiến dịch...'
-                  : mode === 'draft'
-                    ? 'Lưu nháp nhiều Page'
-                    : 'Khởi tạo chiến dịch hàng loạt'}
-              </button>
+
+              {(submitBlockReasons.length > 0 || (mode === 'draft' && dryRunBlockReason)) && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900">
+                  <span className="font-semibold">Lý do nút đang bị khóa: </span>
+                  {submitBlockReasons.length > 0
+                    ? submitBlockReasons.join(' • ')
+                    : dryRunBlockReason}
+                </div>
+              )}
             </div>
           </section>
         </div>
@@ -1013,6 +1233,268 @@ export function BulkPostsPage() {
           </div>
         </aside>
       </form>
+
+      {/* Hộp thoại xem lại trước khi đăng (P0) */}
+      {reviewModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-review-title"
+        >
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl bg-white shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 id="bulk-review-title" className="text-base font-bold text-slate-900">
+                    Xem lại chiến dịch trước khi {mode === 'draft' ? 'lưu nháp' : 'gửi'}
+                  </h3>
+                  {reviewForcedDryRun || dryRun ? (
+                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                      CHẠY THỬ (DRY RUN)
+                    </span>
+                  ) : mode === 'draft' ? (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                      LƯU NHÁP
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
+                      ĐĂNG THẬT (LIVE)
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-600">
+                  Tổng: <strong>{targetCount} Page</strong> · Chế độ: <strong>{mode}</strong>
+                  {(mode === 'internal' || mode === 'fb_native') && (
+                    <>
+                      {' '}
+                      · Bắt đầu: <strong>{scheduledLocalAt.replace('T', ' ')}</strong> (UTC+7)
+                    </>
+                  )}{' '}
+                  · Giãn cách {staggerDelaySec}s + Jitter 0..{jitterMaxSec}s · Chống trùng{' '}
+                  {dedupWindowHours}h
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!submitting) {
+                    setReviewModalOpen(false);
+                    setErrorMsg(null);
+                  }
+                }}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Đóng hộp thoại xem lại"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4 text-xs">
+              {errorMsg && (
+                <div className="space-y-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-rose-800">
+                  <div className="font-semibold">Không thể gửi chiến dịch:</div>
+                  <div>{errorMsg}</div>
+                  {errorDetailsJson && (
+                    <pre className="max-h-36 overflow-auto rounded border border-rose-200 bg-white p-2 font-mono text-[11px] text-rose-900">
+                      {errorDetailsJson}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {reviewCheckLoading && (
+                <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  Đang kiểm tra quota hôm nay và lịch sử trùng nội dung...
+                </div>
+              )}
+
+              {reviewQuotaExhaustedCount > 0 && (
+                <div className="flex items-start gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2.5 text-rose-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                  <div>
+                    <div className="font-semibold">
+                      Cảnh báo hết quota: {reviewQuotaExhaustedCount} Page đã đạt giới hạn bài/ngày.
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-rose-800">
+                      Nếu gửi ở chế độ LIVE, các Page hết quota có thể bị Worker từ chối hoặc báo lỗi.
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {(reviewRecentDupCount > 0 || reviewBatchDupPageCount > 1) && (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div className="space-y-1">
+                    {reviewRecentDupCount > 0 && (
+                      <div>
+                        <strong>Cảnh báo trùng nội dung đã đăng/hẹn:</strong> Có{' '}
+                        {reviewRecentDupCount} Page trùng nội dung bài viết thật trong{' '}
+                        {dedupWindowHours} giờ gần đây (có thể bị backend chặn theo quy tắc chống trùng).
+                      </div>
+                    )}
+                    {reviewBatchDupPageCount > 1 && (
+                      <div>
+                        <strong>Cảnh báo trùng nội dung giữa các Page:</strong> Có{' '}
+                        {reviewBatchDupPageCount} Page đang có nội dung sau thay biến giống hệt nhau;
+                        nên dùng biến mẫu hoặc biến thể riêng để giảm rủi ro spam.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {preflightIssues.length > 0 && (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div>
+                    <div className="font-semibold">
+                      Lưu ý trạng thái Page: {preflightIssues.length} Page đang có vấn đề (revoked / reauth / tạm dừng / cooldown BUC).
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="font-semibold text-slate-800">
+                  Danh sách Page & Nội dung đã thay biến ({reviewItems.length} Page):
+                </div>
+                <div className="space-y-2">
+                  {reviewItems.map((item, idx) => (
+                    <div
+                      key={item.pageId}
+                      className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-slate-400">#{idx + 1}</span>
+                          <span className="font-semibold text-slate-900">
+                            {item.page?.page_name || item.pageId}
+                          </span>
+                          {item.page?.fb_page_id && (
+                            <span className="font-mono text-[11px] text-slate-500">
+                              ({item.page.fb_page_id})
+                            </span>
+                          )}
+                          {item.hasCustomVariant && (
+                            <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
+                              Biến thể riêng
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          {item.quota ? (
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-medium ${
+                                item.quotaExhausted
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              Quota: {item.quota.used}/{item.quota.max_posts_per_day}
+                              {item.quotaExhausted ? ' (Hết quota)' : ''}
+                            </span>
+                          ) : (
+                            <span className="rounded bg-slate-200 px-1.5 py-0.5 text-slate-600">
+                              Tối đa: {item.page?.max_posts_per_day ?? '?'}/ngày
+                            </span>
+                          )}
+                          {item.recentDuplicatePostTitle && (
+                            <span className="rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-800">
+                              Trùng bài: {item.recentDuplicatePostTitle}
+                            </span>
+                          )}
+                          {item.batchDuplicateCount > 1 && !item.recentDuplicatePostTitle && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
+                              Trùng nội dung ({item.batchDuplicateCount} Page)
+                            </span>
+                          )}
+                          {item.preflightIssue && (
+                            <span className="rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-800">
+                              {item.preflightIssue}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <p className="whitespace-pre-wrap break-words rounded border border-slate-200 bg-white px-2.5 py-2 text-slate-800">
+                        {item.renderedText || '(Không có văn bản)'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {isReviewLiveConfirmRequired && (
+                <div className="space-y-2 rounded-lg border-2 border-rose-300 bg-rose-50 p-3.5 text-rose-900">
+                  <label htmlFor="live-confirm-input" className="block font-semibold">
+                    Xác nhận đăng thật (LIVE): Gõ chính xác{' '}
+                    <code className="rounded bg-white px-1.5 py-0.5 font-mono text-rose-700">
+                      {expectedLiveConfirmPhrase}
+                    </code>{' '}
+                    để tiếp tục
+                  </label>
+                  <input
+                    id="live-confirm-input"
+                    type="text"
+                    value={reviewConfirmText}
+                    onChange={(e) => setReviewConfirmText(e.target.value)}
+                    placeholder={expectedLiveConfirmPhrase}
+                    autoFocus
+                    className="w-full rounded-lg border border-rose-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 focus:border-rose-500 focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+              {reviewConfirmBlockedReason && (
+                <div className="text-[11px] font-medium text-rose-700">
+                  Nút xác nhận đang bị khóa: {reviewConfirmBlockedReason}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setReviewModalOpen(false);
+                    setErrorMsg(null);
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Quay lại chỉnh sửa
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting || reviewConfirmBlockedReason !== null}
+                  title={reviewConfirmBlockedReason || undefined}
+                  onClick={() => void executeCampaignSubmit(reviewForcedDryRun)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isReviewLiveConfirmRequired
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : reviewForcedDryRun
+                        ? 'bg-amber-700 hover:bg-amber-800'
+                        : 'bg-slate-900 hover:bg-slate-800'
+                  }`}
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {submitting
+                    ? 'Đang gửi...'
+                    : reviewForcedDryRun
+                      ? `Xác nhận chạy thử (${targetCount} Page)`
+                      : mode === 'draft'
+                        ? `Xác nhận lưu nháp (${targetCount} Page)`
+                        : isReviewLiveConfirmRequired
+                          ? `Xác nhận ĐĂNG LIVE (${targetCount} Page)`
+                          : `Xác nhận gửi (${targetCount} Page)`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* KHỐI KẾT QUẢ & TIẾN ĐỘ CHIẾN DỊCH */}
       <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs">

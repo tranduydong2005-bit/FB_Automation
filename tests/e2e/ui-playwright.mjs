@@ -503,10 +503,15 @@ async function run() {
       await page.waitForTimeout(500);
     });
 
-    await step('5b. /bulk-posts Pre-flight Check, Live Preview, gửi DRY_RUN và xem khối kết quả', async () => {
+    await step('5b. /bulk-posts Pre-flight Check, Live Preview, Review Modal, gửi DRY_RUN và xem khối kết quả', async () => {
       await page.getByRole('navigation').getByRole('link', { name: 'Đăng hàng loạt' }).click();
       await page.waitForURL('**/bulk-posts');
       await page.getByRole('heading', { name: 'Đăng hàng loạt (Bulk Posts)' }).waitFor();
+
+      // P0 (3): không mặc định "immediate" & P0 (4): nút bị khóa phải hiện lý do
+      const modeSelect = page.locator('section select').nth(1);
+      assert.notEqual(await modeSelect.inputValue(), 'immediate');
+      await page.getByText(/Lý do nút đang bị khóa:/i).waitFor();
 
       await page.getByPlaceholder('VD: Ra mắt bộ sưu tập tháng 11...').fill(`${testPrefix} Bulk Campaign`);
       await page.locator('textarea').first().fill('Xin chào {{ten_page}} - {{branch_name}}!');
@@ -523,8 +528,15 @@ async function run() {
       await page.getByRole('button', { name: /Bỏ chọn các Page không hợp lệ/i }).click();
       await page.getByText(/Tất cả 2 Page đã chọn đều hợp lệ/i).waitFor();
 
-      // Submit Bulk DRY_RUN
-      await page.getByRole('button', { name: 'Khởi tạo chiến dịch hàng loạt' }).click();
+      // P0 (2) + (1): kiểm tra nút chính ghi rõ số page + nút Chạy thử (dry run) mở hộp thoại xem lại
+      await page.getByRole('button', { name: 'Chạy mô phỏng (2 Page)' }).waitFor();
+      await page.getByRole('button', { name: 'Chạy thử (dry run)' }).click();
+      const reviewDialog = page.getByRole('dialog');
+      await reviewDialog.waitFor();
+      await reviewDialog.getByText(`Xin chào ${testPrefix} Page Một - Hà Nội!`).waitFor();
+      await reviewDialog.getByText(`Xin chào ${testPrefix} Page Hai - Sài Gòn!`).waitFor();
+      await reviewDialog.getByRole('button', { name: 'Xác nhận chạy thử (2 Page)' }).click();
+
       await page.getByText(/Đã khởi tạo thành công chiến dịch/i).waitFor({ timeout: 5000 });
       await page.getByRole('heading', { name: 'Kết quả & Tiến độ chiến dịch Bulk' }).waitFor();
       await page.getByRole('button', { name: /Tất cả \(2\)/i }).waitFor();

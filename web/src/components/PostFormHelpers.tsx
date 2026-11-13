@@ -363,6 +363,22 @@ export function MediaPickerSection({
   );
 }
 
+export function getPagePreflightIssue(page: FbPage): string | null {
+  if (page.status === 'revoked' || page.token_status === 'revoked') {
+    return 'Đã bị thu hồi quyền (revoked)';
+  }
+  if (page.status === 'reauth_required' || page.token_status === 'reauth_required') {
+    return 'Cần xác thực lại OAuth (reauth_required)';
+  }
+  if (!page.is_auto_post_enabled || page.status === 'paused') {
+    return 'Đang tạm dừng đăng tự động';
+  }
+  if (page.buc_cooldown_until && Date.parse(page.buc_cooldown_until) > Date.now()) {
+    return 'Đang trong thời gian cooldown BUC';
+  }
+  return null;
+}
+
 export function PageAndGroupSelector({
   pages,
   groups,
@@ -373,6 +389,7 @@ export function PageAndGroupSelector({
   onChangeGroupIds,
   onChangePageVariants,
   maxTargets = 50,
+  showBulkSelectButtons = false,
 }: {
   pages: FbPage[];
   groups: PageGroup[];
@@ -383,6 +400,7 @@ export function PageAndGroupSelector({
   onChangeGroupIds?: (ids: string[]) => void;
   onChangePageVariants: (next: Record<string, string>) => void;
   maxTargets?: number;
+  showBulkSelectButtons?: boolean;
 }) {
   const [pageSearch, setPageSearch] = useState('');
   const [variantEditorPageId, setVariantEditorPageId] = useState('');
@@ -452,6 +470,22 @@ export function PageAndGroupSelector({
     onChangePageVariants(next);
   }
 
+  const validPages = useMemo(
+    () => pages.filter((p) => getPagePreflightIssue(p) === null),
+    [pages]
+  );
+
+  function selectAllValidPages() {
+    onChangePageIds(validPages.slice(0, maxTargets).map((p) => p.id));
+  }
+
+  function clearAllSelections() {
+    onChangePageIds([]);
+    if (onChangeGroupIds) {
+      onChangeGroupIds([]);
+    }
+  }
+
   const exceedsLimit = resolvedUniquePageIds.length > maxTargets;
 
   return (
@@ -460,11 +494,33 @@ export function PageAndGroupSelector({
         <div className="text-xs font-semibold text-slate-800">
           Page đích ({resolvedUniquePageIds.length}/{maxTargets} Page duy nhất)
         </div>
-        {exceedsLimit && (
-          <span className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
-            Vượt quá giới hạn {maxTargets} Page!
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {showBulkSelectButtons && (
+            <>
+              <button
+                type="button"
+                onClick={selectAllValidPages}
+                disabled={validPages.length === 0}
+                className="rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+              >
+                Chọn tất cả Page hợp lệ ({Math.min(validPages.length, maxTargets)})
+              </button>
+              <button
+                type="button"
+                onClick={clearAllSelections}
+                disabled={selectedPageIds.length === 0 && selectedGroupIds.length === 0}
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Bỏ chọn tất cả
+              </button>
+            </>
+          )}
+          {exceedsLimit && (
+            <span className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+              Vượt quá giới hạn {maxTargets} Page!
+            </span>
+          )}
+        </div>
       </div>
 
       {groups.length > 0 && (
@@ -511,9 +567,11 @@ export function PageAndGroupSelector({
           {filteredPages.map((page) => {
             const checked = selectedPageIds.includes(page.id);
             const badge = getPageStatusBadge(page.status);
+            const issue = getPagePreflightIssue(page);
             return (
               <label
                 key={page.id}
+                title={issue || undefined}
                 className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
                   checked ? 'border-slate-900 bg-white ring-1 ring-slate-900' : 'border-slate-200 bg-white'
                 }`}
@@ -525,7 +583,15 @@ export function PageAndGroupSelector({
                     onChange={() => togglePage(page.id)}
                     className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
                   />
-                  <span className="truncate font-medium text-slate-800">{page.page_name}</span>
+                  <span className="min-w-0">
+                    <span className="block truncate font-medium text-slate-800">
+                      {page.page_name}
+                    </span>
+                    <span className="block text-[10px] text-slate-500">
+                      Quota: {page.max_posts_per_day}/ngày
+                      {issue ? ` · ${issue}` : ''}
+                    </span>
+                  </span>
                 </span>
                 <StatusBadge label={badge.label} tone={badge.tone} />
               </label>

@@ -1,8 +1,26 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { CheckCircle2, Layers, RefreshCw, Send } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  Eye,
+  Film,
+  Globe,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
   formatApiError,
+  getPagePreflightIssue,
   loadAllPageGroupsCatalog,
   loadAllPagesCatalog,
   loadReadyMediaCatalog,
@@ -12,12 +30,60 @@ import {
   validatePostContentClient,
   vnDatetimeLocalToIsoOffset,
 } from '../components/PostFormHelpers';
-import { getPostStatusBadge, StatusBadge } from '../components/StatusBadge';
+import {
+  formatDateTime,
+  getPostStatusBadge,
+  getPostTargetStatusBadge,
+  getPostTypeLabel,
+  StatusBadge,
+} from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, bulkPostsApi, postsApi } from '../lib/api';
-import type { FbPage, MediaAsset, PageGroup, PostDto, PostType, ScheduleMode } from '../types/api';
+import type {
+  FbPage,
+  MediaAsset,
+  PageGroup,
+  PostDto,
+  PostTargetDto,
+  PostType,
+  ScheduleMode,
+} from '../types/api';
 
 type BulkModeOption = 'immediate' | 'internal' | 'fb_native' | 'draft';
+type ResultFilterTab = 'all' | 'published' | 'pending' | 'failed';
+
+const QUICK_TEMPLATE_VARS = ['{{ten_page}}', '{{page_name}}', '{{branch_name}}', '{{hotline}}'];
+const TEMPLATE_RE = /\{\{([a-zA-Z0-9_]{1,32})\}\}|\{([a-zA-Z0-9_]{1,32})\}/g;
+
+function renderPreviewMessage(raw: string, page: FbPage | undefined): string {
+  if (!raw) return '';
+  if (!page) return raw;
+  const vars: Record<string, string> = {
+    ten_page: page.page_name,
+    page_name: page.page_name,
+    ...(page.template_variables || {}),
+  };
+  return raw.replace(TEMPLATE_RE, (full, k1, k2) => {
+    const key = k1 || k2;
+    if (key && Object.hasOwn(vars, key) && vars[key] !== undefined && vars[key] !== null) {
+      return String(vars[key]);
+    }
+    return full;
+  });
+}
+
+function isPendingTarget(target: PostTargetDto): boolean {
+  return (
+    target.status === 'scheduled' ||
+    target.status === 'scheduled_on_fb' ||
+    target.status === 'publishing' ||
+    target.status === 'draft'
+  );
+}
+
+function isFailedTarget(target: PostTargetDto): boolean {
+  return target.status === 'failed' || target.status === 'failed_retryable';
+}
 
 export function BulkPostsPage() {
   const { dryRun } = useAuth();
@@ -47,13 +113,25 @@ export function BulkPostsPage() {
   const [jitterMaxSec, setJitterMaxSec] = useState(15);
   const [dedupWindowHours, setDedupWindowHours] = useState(24);
 
+  const [previewPageId, setPreviewPageId] = useState<string>('');
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorDetailsJson, setErrorDetailsJson] = useState<string | null>(null);
-  const [createdResult, setCreatedResult] = useState<{
-    post: PostDto;
-    targetCount: number;
-  } | null>(null);
+
+  // Campaign tracking & history
+  const [recentCampaigns, setRecentCampaigns] = useState<PostDto[]>([]);
+  const [loadingRecent, setLoadingRecent] = useState(false);
+  const [activeCampaign, setActiveCampaign] = useState<PostDto | null>(null);
+  const [resultFilter, setResultFilter] = useState<ResultFilterTab>('all');
+  const [campaignFeedback, setCampaignFeedback] = useState<string | null>(null);
+  const [campaignError, setCampaignError] = useState<string | null>(null);
+  const [busyTargetId, setBusyTargetId] = useState<string | null>(null);
+  const [bulkActionBusy, setBulkActionBusy] = useState<'retry_all' | 'cancel_all' | null>(null);
+
+  const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
+  const mediaMap = useMemo(() => new Map(mediaCatalog.map((m) => [m.id, m])), [mediaCatalog]);
 
   const loadCatalogs = useCallback(async () => {
     setCatalogLoading(true);
@@ -73,9 +151,31 @@ export function BulkPostsPage() {
     }
   }, []);
 
+  const loadRecentCampaigns = useCallback(
+    async (selectNewestIfEmpty = false) => {
+      setLoadingRecent(true);
+      try {
+        const res = await postsApi.list({ limit: 20, include_dry_run: Boolean(dryRun) });
+        const bulkItems = res.data.items.filter(
+          (item) => item.targets.length > 1 || item.target_summary.total > 1
+        );
+        setRecentCampaigns(bulkItems);
+        if (selectNewestIfEmpty && bulkItems.length > 0) {
+          setActiveCampaign((prev) => prev ?? bulkItems[0]);
+        }
+      } catch {
+        // Bỏ qua lỗi nạp lịch sử phụ để không làm gián đoạn form chính
+      } finally {
+        setLoadingRecent(false);
+      }
+    },
+    [dryRun]
+  );
+
   useEffect(() => {
     void loadCatalogs();
-  }, [loadCatalogs]);
+    void loadRecentCampaigns(true);
+  }, [loadCatalogs, loadRecentCampaigns]);
 
   async function refreshMedia() {
     setMediaLoading(true);
@@ -111,6 +211,59 @@ export function BulkPostsPage() {
     return ordered;
   }, [selectedPageIds, selectedGroupIds, groups]);
 
+  // Keep previewPageId synced with selected pages
+  useEffect(() => {
+    if (resolvedUniquePageIds.length === 0) {
+      setPreviewPageId('');
+      return;
+    }
+    if (!previewPageId || !resolvedUniquePageIds.includes(previewPageId)) {
+      setPreviewPageId(resolvedUniquePageIds[0]);
+    }
+  }, [resolvedUniquePageIds, previewPageId]);
+
+  // Pre-flight check on selected pages
+  const preflightIssues = useMemo(() => {
+    const issues: Array<{ page: FbPage; reason: string }> = [];
+    for (const pid of resolvedUniquePageIds) {
+      const page = pageMap.get(pid);
+      if (!page) continue;
+      const reason = getPagePreflightIssue(page);
+      if (reason) {
+        issues.push({ page, reason });
+      }
+    }
+    return issues;
+  }, [resolvedUniquePageIds, pageMap]);
+
+  function handleRemoveInvalidPages() {
+    const invalidIds = new Set(preflightIssues.map((i) => i.page.id));
+    if (invalidIds.size === 0) return;
+
+    const validSelectedSet = new Set(
+      resolvedUniquePageIds.filter((pid) => !invalidIds.has(pid))
+    );
+    setSelectedGroupIds([]);
+    setSelectedPageIds(Array.from(validSelectedSet));
+  }
+
+  function insertTemplateVariable(token: string) {
+    const el = textareaRef.current;
+    if (!el) {
+      setBaseMessage((prev) => (prev ? `${prev} ${token}` : token));
+      return;
+    }
+    const start = el.selectionStart ?? baseMessage.length;
+    const end = el.selectionEnd ?? baseMessage.length;
+    const next = baseMessage.slice(0, start) + token + baseMessage.slice(end);
+    setBaseMessage(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
+    });
+  }
+
   function handleChangePostType(nextType: PostType) {
     setPostType(nextType);
     if (nextType === 'text' || nextType === 'link') setMediaAssetIds([]);
@@ -124,7 +277,8 @@ export function BulkPostsPage() {
     e.preventDefault();
     setErrorMsg(null);
     setErrorDetailsJson(null);
-    setCreatedResult(null);
+    setCampaignFeedback(null);
+    setCampaignError(null);
 
     const contentErr = validatePostContentClient({
       postType,
@@ -170,10 +324,12 @@ export function BulkPostsPage() {
               : { page_id: pid }
           ),
         });
-        setCreatedResult({
-          post: res.data.post,
-          targetCount: res.data.post.targets.length,
-        });
+        setActiveCampaign(res.data.post);
+        setResultFilter('all');
+        setCampaignFeedback(
+          `Đã lưu nháp chiến dịch cho ${res.data.post.targets.length} Page đích.`
+        );
+        void loadRecentCampaigns(false);
         return;
       }
 
@@ -226,11 +382,11 @@ export function BulkPostsPage() {
         dedup_window_hours: dedupWindowHours,
       });
 
-      setCreatedResult({
-        post: res.data.post,
-        targetCount:
-          res.data.resolved_page_ids?.length ?? res.data.post.targets.length,
-      });
+      const count = res.data.resolved_page_ids?.length ?? res.data.post.targets.length;
+      setActiveCampaign(res.data.post);
+      setResultFilter('all');
+      setCampaignFeedback(`Đã khởi tạo thành công chiến dịch (${count} Page đích)!`);
+      void loadRecentCampaigns(false);
     } catch (err) {
       setErrorMsg(formatApiError(err, 'Tạo chiến dịch đăng hàng loạt thất bại'));
       if (err instanceof ApiError && err.details) {
@@ -241,14 +397,180 @@ export function BulkPostsPage() {
     }
   }
 
+  const refreshActiveCampaign = useCallback(async (postId: string) => {
+    try {
+      const res = await postsApi.getDetails(postId);
+      setActiveCampaign(res.data.post);
+      setRecentCampaigns((prev) =>
+        prev.map((item) => (item.id === res.data.post.id ? res.data.post : item))
+      );
+    } catch {
+      // Bỏ qua lỗi poll tạm thời
+    }
+  }, []);
+
+  // Poll every 3s when active campaign has scheduled or publishing targets
+  const shouldPollActiveCampaign = useMemo(() => {
+    if (!activeCampaign) return false;
+    return activeCampaign.targets.some(
+      (t) => t.status === 'scheduled' || t.status === 'publishing'
+    );
+  }, [activeCampaign]);
+
+  useEffect(() => {
+    if (!activeCampaign || !shouldPollActiveCampaign) return;
+    const timer = window.setInterval(() => {
+      void refreshActiveCampaign(activeCampaign.id);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeCampaign, shouldPollActiveCampaign, refreshActiveCampaign]);
+
+  async function handleRetrySingleTarget(target: PostTargetDto) {
+    if (!activeCampaign) return;
+    setBusyTargetId(target.id);
+    setCampaignError(null);
+    setCampaignFeedback(null);
+    try {
+      await postsApi.retryTarget(target.id);
+      setCampaignFeedback(`Đã xếp hàng thử lại cho Page "${target.page_name || target.page_id}".`);
+      await refreshActiveCampaign(activeCampaign.id);
+    } catch (err) {
+      setCampaignError(formatApiError(err, 'Không thử lại được target'));
+    } finally {
+      setBusyTargetId(null);
+    }
+  }
+
+  async function handleCancelSingleTarget(target: PostTargetDto) {
+    if (!activeCampaign) return;
+    setBusyTargetId(target.id);
+    setCampaignError(null);
+    setCampaignFeedback(null);
+    try {
+      await postsApi.cancelTarget(target.id);
+      setCampaignFeedback(`Đã hủy lịch đăng cho Page "${target.page_name || target.page_id}".`);
+      await refreshActiveCampaign(activeCampaign.id);
+    } catch (err) {
+      setCampaignError(formatApiError(err, 'Không hủy được target'));
+    } finally {
+      setBusyTargetId(null);
+    }
+  }
+
+  async function handleRetryAllFailedTargets() {
+    if (!activeCampaign) return;
+    const failedTargets = activeCampaign.targets.filter(isFailedTarget);
+    if (failedTargets.length === 0) return;
+
+    setBulkActionBusy('retry_all');
+    setCampaignError(null);
+    setCampaignFeedback(null);
+    let okCount = 0;
+    const errors: string[] = [];
+
+    for (const target of failedTargets) {
+      try {
+        await postsApi.retryTarget(target.id);
+        okCount += 1;
+      } catch (err) {
+        errors.push(`${target.page_name || target.page_id}: ${formatApiError(err, 'Lỗi')}`);
+      }
+    }
+
+    await refreshActiveCampaign(activeCampaign.id);
+    setBulkActionBusy(null);
+
+    if (okCount > 0) {
+      setCampaignFeedback(`Đã xếp hàng thử lại ${okCount}/${failedTargets.length} target lỗi.`);
+    }
+    if (errors.length > 0) {
+      setCampaignError(errors.slice(0, 3).join('; '));
+    }
+  }
+
+  async function handleCancelAllPendingTargets() {
+    if (!activeCampaign) return;
+    const cancellable = activeCampaign.targets.filter(
+      (t) => t.status === 'scheduled' || t.status === 'scheduled_on_fb'
+    );
+    if (cancellable.length === 0) return;
+
+    setBulkActionBusy('cancel_all');
+    setCampaignError(null);
+    setCampaignFeedback(null);
+    let okCount = 0;
+    const errors: string[] = [];
+
+    for (const target of cancellable) {
+      try {
+        await postsApi.cancelTarget(target.id);
+        okCount += 1;
+      } catch (err) {
+        errors.push(`${target.page_name || target.page_id}: ${formatApiError(err, 'Lỗi')}`);
+      }
+    }
+
+    await refreshActiveCampaign(activeCampaign.id);
+    setBulkActionBusy(null);
+
+    if (okCount > 0) {
+      setCampaignFeedback(`Đã hủy ${okCount}/${cancellable.length} target đang chờ.`);
+    }
+    if (errors.length > 0) {
+      setCampaignError(errors.slice(0, 3).join('; '));
+    }
+  }
+
+  // Live preview computed values
+  const previewPage = previewPageId ? pageMap.get(previewPageId) : undefined;
+  const rawPreviewText =
+    (previewPage && pageVariants[previewPage.id]?.trim()) || baseMessage.trim();
+  const renderedPreviewText = renderPreviewMessage(rawPreviewText, previewPage);
+  const selectedMediaItems = mediaAssetIds
+    .map((id) => mediaMap.get(id))
+    .filter((item): item is MediaAsset => Boolean(item));
+
+  // Active campaign stats & filtered targets
+  const campaignStats = useMemo(() => {
+    if (!activeCampaign) {
+      return { total: 0, published: 0, pending: 0, failed: 0, cancelled: 0 };
+    }
+    const targets = activeCampaign.targets;
+    const published = targets.filter((t) => t.status === 'published').length;
+    const pending = targets.filter(isPendingTarget).length;
+    const failed = targets.filter(isFailedTarget).length;
+    const cancelled = targets.filter((t) => t.status === 'cancelled').length;
+    return {
+      total: targets.length,
+      published,
+      pending,
+      failed,
+      cancelled,
+    };
+  }, [activeCampaign]);
+
+  const filteredTargets = useMemo(() => {
+    if (!activeCampaign) return [];
+    switch (resultFilter) {
+      case 'published':
+        return activeCampaign.targets.filter((t) => t.status === 'published');
+      case 'pending':
+        return activeCampaign.targets.filter(isPendingTarget);
+      case 'failed':
+        return activeCampaign.targets.filter(isFailedTarget);
+      default:
+        return activeCampaign.targets;
+    }
+  }, [activeCampaign, resultFilter]);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900">Đăng hàng loạt (Bulk Posts)</h1>
           <p className="text-sm text-slate-600">
-            Xuất bản hoặc hẹn lịch 1 chiến dịch tới tối đa 50 Page (chọn lẻ hoặc qua Nhóm Page),
-            áp dụng giãn cách + kiểm tra All-or-Nothing.
+            Xuất bản hoặc hẹn lịch 1 chiến dịch tới tối đa 50 Page, xem trước theo từng Page và
+            kiểm tra an toàn All-or-Nothing trước khi gửi.
           </p>
         </div>
         <button
@@ -276,215 +598,757 @@ export function BulkPostsPage() {
         </div>
       )}
 
-      {createdResult && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
-          <div className="flex items-start gap-2.5">
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div>
-              <div className="font-semibold">
-                Đã tạo thành công chiến dịch ({createdResult.targetCount} Page đích)!
-              </div>
-              <div className="mt-1 flex items-center gap-2">
-                <span>Post ID:</span>
-                <span className="font-mono">{createdResult.post.id}</span>
-                <StatusBadge
-                  label={getPostStatusBadge(createdResult.post.status).label}
-                  tone={getPostStatusBadge(createdResult.post.status).tone}
-                />
-              </div>
-            </div>
-          </div>
-          <Link
-            to="/posts"
-            className="rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
-          >
-            Xem danh sách Bài viết
-          </Link>
-        </div>
-      )}
-
-      <form
-        onSubmit={handleSubmit}
-        className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 shadow-xs text-xs"
-      >
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <div className="sm:col-span-2">
-            <label className="mb-1 block font-medium text-slate-700">
-              Tiêu đề chiến dịch (tùy chọn)
-            </label>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="VD: Ra mắt bộ sưu tập tháng 11..."
-              className="w-full rounded-lg border border-slate-300 px-3 py-2"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block font-medium text-slate-700">Loại bài</label>
-            <select
-              value={postType}
-              onChange={(e) => handleChangePostType(e.target.value as PostType)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
-            >
-              <option value="text">Văn bản (text)</option>
-              <option value="link">Liên kết (link)</option>
-              <option value="photo">1 Ảnh (photo)</option>
-              <option value="multi_photo">Nhiều ảnh (multi_photo)</option>
-              <option value="video">Video (video)</option>
-            </select>
-          </div>
-        </div>
-
-        <div>
-          <label className="mb-1 block font-medium text-slate-700">
-            Nội dung chung (base_message)
-          </label>
-          <textarea
-            rows={4}
-            value={baseMessage}
-            onChange={(e) => setBaseMessage(e.target.value)}
-            placeholder="Hỗ trợ biến mẫu {{ten_page}}, {{branch_name}}, {{hotline}}..."
-            className="w-full rounded-lg border border-slate-300 px-3 py-2"
-          />
-        </div>
-
-        {postType === 'link' && (
-          <div>
-            <label className="mb-1 block font-medium text-slate-700">Link URL</label>
-            <input
-              type="url"
-              required
-              value={linkUrl}
-              onChange={(e) => setLinkUrl(e.target.value)}
-              placeholder="https://example.com/offer"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2"
-            />
-          </div>
-        )}
-
-        <MediaPickerSection
-          postType={postType}
-          selectedIds={mediaAssetIds}
-          mediaCatalog={mediaCatalog}
-          loading={mediaLoading}
-          onRefresh={() => void refreshMedia()}
-          onChange={setMediaAssetIds}
-        />
-
-        <PageAndGroupSelector
-          pages={pages}
-          groups={groups}
-          selectedPageIds={selectedPageIds}
-          selectedGroupIds={selectedGroupIds}
-          pageVariants={pageVariants}
-          onChangePageIds={setSelectedPageIds}
-          onChangeGroupIds={setSelectedGroupIds}
-          onChangePageVariants={setPageVariants}
-          maxTargets={50}
-        />
-
-        {/* Scheduling & Anti-spam config */}
-        <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-            <Layers className="h-4 w-4" />
-            Chế độ xuất bản & Giãn cách giữa các Page
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div>
-              <label className="mb-1 block font-medium text-slate-700">Chế độ</label>
-              <select
-                value={mode}
-                onChange={(e) => setMode(e.target.value as BulkModeOption)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
-              >
-                <option value="immediate">Đăng ngay hàng loạt (immediate)</option>
-                <option value="internal">Hẹn lịch nội bộ (internal)</option>
-                <option value="fb_native">Hẹn lịch Meta native (fb_native)</option>
-                <option value="draft">Lưu nháp nhiều Page (draft)</option>
-              </select>
-            </div>
-
-            {(mode === 'internal' || mode === 'fb_native') && (
+      {/* Bố cục 2 cột: Trái 7 phần (Form 3 bước) — Phải 5 phần (Sticky Preview & Pre-flight) */}
+      <form onSubmit={handleSubmit} className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+        {/* CỘT TRÁI: 3 BƯỚC */}
+        <div className="space-y-5 lg:col-span-7">
+          {/* Bước 1: Nội dung & Media */}
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-xs shadow-xs">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">
+                1
+              </span>
               <div>
+                <h2 className="text-sm font-semibold text-slate-900">Nội dung & Media</h2>
+                <p className="text-[11px] text-slate-500">
+                  Nhập tiêu đề quản trị, nội dung chung và media đính kèm.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="sm:col-span-2">
                 <label className="mb-1 block font-medium text-slate-700">
-                  Mốc bắt đầu (Asia/Ho_Chi_Minh)
+                  Tiêu đề chiến dịch (tùy chọn)
                 </label>
                 <input
-                  type="datetime-local"
-                  required
-                  value={scheduledLocalAt}
-                  onChange={(e) => setScheduledLocalAt(e.target.value)}
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="VD: Ra mắt bộ sưu tập tháng 11..."
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-slate-700">Loại bài</label>
+                <select
+                  value={postType}
+                  onChange={(e) => handleChangePostType(e.target.value as PostType)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                >
+                  <option value="text">Văn bản (text)</option>
+                  <option value="link">Liên kết (link)</option>
+                  <option value="photo">1 Ảnh (photo)</option>
+                  <option value="multi_photo">Nhiều ảnh (multi_photo)</option>
+                  <option value="video">Video (video)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="font-medium text-slate-700">
+                  Nội dung chung (base_message)
+                </label>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[11px] text-slate-500">Chèn nhanh:</span>
+                  {QUICK_TEMPLATE_VARS.map((token) => (
+                    <button
+                      key={token}
+                      type="button"
+                      onClick={() => insertTemplateVariable(token)}
+                      className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 hover:bg-indigo-100"
+                    >
+                      +{token}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <textarea
+                ref={textareaRef}
+                rows={4}
+                value={baseMessage}
+                onChange={(e) => setBaseMessage(e.target.value)}
+                placeholder="Hỗ trợ biến mẫu {{ten_page}}, {{branch_name}}, {{hotline}}..."
+                className="w-full rounded-lg border border-slate-300 px-3 py-2"
+              />
+            </div>
+
+            {postType === 'link' && (
+              <div>
+                <label className="mb-1 block font-medium text-slate-700">Link URL</label>
+                <input
+                  type="url"
+                  required
+                  value={linkUrl}
+                  onChange={(e) => setLinkUrl(e.target.value)}
+                  placeholder="https://example.com/offer"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block font-medium text-slate-700">
-                Giãn cách (stagger_delay_sec)
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={3600}
-                value={staggerDelaySec}
-                onChange={(e) => setStaggerDelaySec(Number(e.target.value || 0))}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
-              />
+            <MediaPickerSection
+              postType={postType}
+              selectedIds={mediaAssetIds}
+              mediaCatalog={mediaCatalog}
+              loading={mediaLoading}
+              onRefresh={() => void refreshMedia()}
+              onChange={setMediaAssetIds}
+            />
+          </section>
+
+          {/* Bước 2: Chọn Page & Nhóm Page */}
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-xs shadow-xs">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">
+                2
+              </span>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">Chọn Page & Nhóm Page</h2>
+                <p className="text-[11px] text-slate-500">
+                  Chọn tối đa 50 Page duy nhất, xem quota/ngày và tùy chỉnh biến thể nội dung.
+                </p>
+              </div>
             </div>
 
-            <div>
-              <label className="mb-1 block font-medium text-slate-700">
-                Jitter ngẫu nhiên (0..600s)
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={600}
-                value={jitterMaxSec}
-                onChange={(e) => setJitterMaxSec(Number(e.target.value || 0))}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
-              />
+            <PageAndGroupSelector
+              pages={pages}
+              groups={groups}
+              selectedPageIds={selectedPageIds}
+              selectedGroupIds={selectedGroupIds}
+              pageVariants={pageVariants}
+              onChangePageIds={setSelectedPageIds}
+              onChangeGroupIds={setSelectedGroupIds}
+              onChangePageVariants={setPageVariants}
+              maxTargets={50}
+              showBulkSelectButtons
+            />
+          </section>
+
+          {/* Bước 3: Chế độ xuất bản & Giãn cách */}
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-xs shadow-xs">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">
+                3
+              </span>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Chế độ xuất bản & Giãn cách giữa các Page
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Thiết lập hình thức đăng, thời gian bắt đầu và độ trễ tránh spam.
+                </p>
+              </div>
             </div>
 
-            <div>
-              <label className="mb-1 block font-medium text-slate-700">
-                Chống trùng nội dung (giờ)
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={720}
-                value={dedupWindowHours}
-                onChange={(e) => setDedupWindowHours(Number(e.target.value || 0))}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
-              />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block font-medium text-slate-700">Chế độ</label>
+                <select
+                  value={mode}
+                  onChange={(e) => setMode(e.target.value as BulkModeOption)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                >
+                  <option value="immediate">Đăng ngay hàng loạt (immediate)</option>
+                  <option value="internal">Hẹn lịch nội bộ (internal)</option>
+                  <option value="fb_native">Hẹn lịch Meta native (fb_native)</option>
+                  <option value="draft">Lưu nháp nhiều Page (draft)</option>
+                </select>
+              </div>
+
+              {(mode === 'internal' || mode === 'fb_native') && (
+                <div>
+                  <label className="mb-1 block font-medium text-slate-700">
+                    Mốc bắt đầu (Asia/Ho_Chi_Minh)
+                  </label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={scheduledLocalAt}
+                    onChange={(e) => setScheduledLocalAt(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block font-medium text-slate-700">
+                  Giãn cách (stagger_delay_sec)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={3600}
+                  value={staggerDelaySec}
+                  onChange={(e) => setStaggerDelaySec(Number(e.target.value || 0))}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium text-slate-700">
+                  Jitter ngẫu nhiên (0..600s)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={600}
+                  value={jitterMaxSec}
+                  onChange={(e) => setJitterMaxSec(Number(e.target.value || 0))}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium text-slate-700">
+                  Chống trùng nội dung (giờ)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={720}
+                  value={dedupWindowHours}
+                  onChange={(e) => setDedupWindowHours(Number(e.target.value || 0))}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                />
+              </div>
             </div>
-          </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
+              <div className="text-slate-600">
+                Chế độ hệ thống:{' '}
+                <strong>{dryRun ? 'DRY_RUN (mô phỏng an toàn)' : 'LIVE (đăng thật)'}</strong> ·
+                Tổng Page đích: <strong>{resolvedUniquePageIds.length}/50</strong>
+              </div>
+              <button
+                type="submit"
+                disabled={
+                  submitting ||
+                  resolvedUniquePageIds.length === 0 ||
+                  resolvedUniquePageIds.length > 50
+                }
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {submitting
+                  ? 'Đang gửi chiến dịch...'
+                  : mode === 'draft'
+                    ? 'Lưu nháp nhiều Page'
+                    : 'Khởi tạo chiến dịch hàng loạt'}
+              </button>
+            </div>
+          </section>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
-          <div className="text-slate-600">
-            Chế độ hệ thống:{' '}
-            <strong>{dryRun ? 'DRY_RUN (mô phỏng an toàn)' : 'LIVE (đăng thật)'}</strong> · Tổng
-            Page đích duy nhất: <strong>{resolvedUniquePageIds.length}/50</strong>
+        {/* CỘT PHẢI (STICKY): LIVE PREVIEW + PRE-FLIGHT CHECK */}
+        <aside className="space-y-4 lg:sticky lg:top-4 lg:col-span-5">
+          {/* Card 1: Live Preview */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                <Eye className="h-4 w-4 text-indigo-600" />
+                Xem trước thẻ Facebook
+              </div>
+              <select
+                value={previewPageId}
+                onChange={(e) => setPreviewPageId(e.target.value)}
+                disabled={resolvedUniquePageIds.length === 0}
+                className="max-w-[200px] rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50"
+              >
+                {resolvedUniquePageIds.length === 0 ? (
+                  <option value="">Chưa chọn Page nào</option>
+                ) : (
+                  resolvedUniquePageIds.map((pid) => (
+                    <option key={pid} value={pid}>
+                      {pageMap.get(pid)?.page_name || pid}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            {/* Khung thẻ Facebook */}
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">
+                  {(previewPage?.page_name || 'FB').slice(0, 2).toUpperCase()}
+                </div>
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-slate-900">
+                    {previewPage?.page_name || 'Tên Page xem trước'}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                    <Globe className="h-3 w-3" />
+                    <span>
+                      {mode === 'immediate'
+                        ? 'Đăng ngay'
+                        : mode === 'draft'
+                          ? 'Bản nháp'
+                          : `Hẹn lịch (${mode})`}
+                    </span>
+                    <span>•</span>
+                    <span>{getPostTypeLabel(postType)}</span>
+                  </div>
+                </div>
+              </div>
+
+              {renderedPreviewText ? (
+                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-800">
+                  {renderedPreviewText}
+                </p>
+              ) : (
+                <p className="italic text-slate-400">
+                  Nhập nội dung ở Bước 1 để xem trước bài viết sau khi thay thế biến mẫu...
+                </p>
+              )}
+
+              {postType === 'link' && linkUrl.trim() && (
+                <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-sky-700">
+                  <Link2 className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{linkUrl.trim()}</span>
+                </div>
+              )}
+
+              {selectedMediaItems.length > 0 && (
+                <div className="space-y-2">
+                  {selectedMediaItems.map((media) => (
+                    <div
+                      key={media.id}
+                      className="overflow-hidden rounded-lg border border-slate-200 bg-white"
+                    >
+                      {media.media_type === 'image' && media.remote_url ? (
+                        <img
+                          src={media.remote_url}
+                          alt={media.original_filename || 'Ảnh đính kèm'}
+                          className="max-h-52 w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex items-center gap-2 px-3 py-2.5 text-xs text-slate-700">
+                          {media.media_type === 'video' ? (
+                            <Film className="h-4 w-4 shrink-0 text-indigo-600" />
+                          ) : (
+                            <ImageIcon className="h-4 w-4 shrink-0 text-emerald-600" />
+                          )}
+                          <span className="truncate font-medium">
+                            {media.original_filename || media.remote_url || media.id}
+                          </span>
+                          <span className="ml-auto shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] uppercase text-slate-500">
+                            {media.media_type}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {previewPage && pageVariants[previewPage.id]?.trim() && (
+              <div className="flex items-center gap-1.5 text-[11px] text-indigo-700">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>Đang hiển thị biến thể riêng của Page này.</span>
+              </div>
+            )}
           </div>
-          <button
-            type="submit"
-            disabled={submitting || resolvedUniquePageIds.length === 0 || resolvedUniquePageIds.length > 50}
-            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Send className="h-3.5 w-3.5" />
-            {submitting
-              ? 'Đang gửi chiến dịch...'
-              : mode === 'draft'
-                ? 'Lưu nháp nhiều Page'
-                : 'Khởi tạo chiến dịch hàng loạt'}
-          </button>
-        </div>
+
+          {/* Card 2: Pre-flight Check */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-xs">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                Kiểm tra an toàn trước khi đăng (Pre-flight)
+              </div>
+              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                {resolvedUniquePageIds.length} Page
+              </span>
+            </div>
+
+            {resolvedUniquePageIds.length === 0 ? (
+              <p className="text-slate-500">
+                Chọn ít nhất 1 Page ở Bước 2 để hệ thống kiểm tra trạng thái token, auto-post và
+                cooldown BUC.
+              </p>
+            ) : preflightIssues.length === 0 ? (
+              <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-emerald-800">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                <div>
+                  <div className="font-semibold">
+                    Tất cả {resolvedUniquePageIds.length} Page đã chọn đều hợp lệ!
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-emerald-700">
+                    Token hoạt động, auto-post đang bật và không có Page nào bị cooldown BUC.
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-amber-900">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div className="flex-1">
+                    <div className="font-semibold">
+                      Phát hiện {preflightIssues.length} Page không hợp lệ (có thể gây lỗi
+                      All-or-Nothing):
+                    </div>
+                    <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto text-[11px]">
+                      {preflightIssues.map(({ page, reason }) => (
+                        <li key={page.id} className="flex items-start justify-between gap-2">
+                          <span className="font-medium">{page.page_name}</span>
+                          <span className="shrink-0 text-rose-700">{reason}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRemoveInvalidPages}
+                  className="w-full rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  Bỏ chọn các Page không hợp lệ ({preflightIssues.length})
+                </button>
+              </div>
+            )}
+          </div>
+        </aside>
       </form>
+
+      {/* KHỐI KẾT QUẢ & TIẾN ĐỘ CHIẾN DỊCH */}
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-indigo-600" />
+            <h2 className="text-base font-semibold text-slate-900">
+              Kết quả & Tiến độ chiến dịch Bulk
+            </h2>
+            {shouldPollActiveCampaign && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                <RefreshCw className="h-3 w-3 animate-spin" />
+                Đang tự động cập nhật (3s)
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {activeCampaign && (
+              <button
+                type="button"
+                onClick={() => void refreshActiveCampaign(activeCampaign.id)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Làm mới tiến độ
+              </button>
+            )}
+            <Link
+              to="/posts"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Mở trang Bài viết
+            </Link>
+          </div>
+        </div>
+
+        {/* Chiến dịch Bulk gần đây */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-600">
+            <span className="font-medium">Chiến dịch Bulk gần đây:</span>
+            {loadingRecent && <span>Đang tải...</span>}
+          </div>
+          {recentCampaigns.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-200 px-3 py-3 text-xs text-slate-500">
+              Chưa có chiến dịch Bulk nào gần đây.
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {recentCampaigns.slice(0, 8).map((item) => {
+                const isSelected = activeCampaign?.id === item.id;
+                const badge = getPostStatusBadge(item.status);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveCampaign(item);
+                      setResultFilter('all');
+                      setCampaignFeedback(null);
+                      setCampaignError(null);
+                    }}
+                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition ${
+                      isSelected
+                        ? 'border-indigo-600 bg-indigo-50 text-indigo-900 ring-1 ring-indigo-200'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="max-w-[180px] truncate font-medium">
+                      {item.title || item.base_message.slice(0, 32) || item.id.slice(0, 8)}
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      ({item.target_summary.total} Page)
+                    </span>
+                    <StatusBadge label={badge.label} tone={badge.tone} />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {campaignFeedback && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+            {campaignFeedback}
+          </div>
+        )}
+        {campaignError && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            {campaignError}
+          </div>
+        )}
+
+        {activeCampaign && (
+          <div className="space-y-4 border-t border-slate-100 pt-4">
+            {/* Tổng quan & Progress bar */}
+            <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">
+                    {activeCampaign.title || 'Chiến dịch không tiêu đề'}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {activeCampaign.id}
+                  </span>
+                  <StatusBadge
+                    label={getPostStatusBadge(activeCampaign.status).label}
+                    tone={getPostStatusBadge(activeCampaign.status).tone}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {campaignStats.failed > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkActionBusy !== null}
+                      onClick={() => void handleRetryAllFailedTargets()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {bulkActionBusy === 'retry_all'
+                        ? 'Đang thử lại...'
+                        : `Thử lại các target lỗi (${campaignStats.failed})`}
+                    </button>
+                  )}
+                  {campaignStats.pending > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkActionBusy !== null}
+                      onClick={() => void handleCancelAllPendingTargets()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      {bulkActionBusy === 'cancel_all'
+                        ? 'Đang hủy...'
+                        : 'Hủy các target đang chờ'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Thanh tiến độ */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <span className="text-emerald-700">
+                    Đã đăng: <strong>{campaignStats.published}</strong>
+                  </span>
+                  <span className="text-sky-700">
+                    Đang chờ: <strong>{campaignStats.pending}</strong>
+                  </span>
+                  <span className="text-rose-700">
+                    Lỗi: <strong>{campaignStats.failed}</strong>
+                  </span>
+                  {campaignStats.cancelled > 0 && (
+                    <span className="text-slate-600">
+                      Đã hủy: <strong>{campaignStats.cancelled}</strong>
+                    </span>
+                  )}
+                  <span className="ml-auto text-slate-500">
+                    Tổng: <strong>{campaignStats.total}</strong> target
+                  </span>
+                </div>
+                <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  {campaignStats.total > 0 && (
+                    <>
+                      <div
+                        className="bg-emerald-500 transition-all"
+                        style={{
+                          width: `${(campaignStats.published / campaignStats.total) * 100}%`,
+                        }}
+                      />
+                      <div
+                        className="bg-sky-500 transition-all"
+                        style={{
+                          width: `${(campaignStats.pending / campaignStats.total) * 100}%`,
+                        }}
+                      />
+                      <div
+                        className="bg-rose-500 transition-all"
+                        style={{
+                          width: `${(campaignStats.failed / campaignStats.total) * 100}%`,
+                        }}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Tab lọc nhanh */}
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  ['all', `Tất cả (${campaignStats.total})`],
+                  ['published', `Đã đăng (${campaignStats.published})`],
+                  ['pending', `Đang chờ (${campaignStats.pending})`],
+                  ['failed', `Lỗi (${campaignStats.failed})`],
+                ] as const
+              ).map(([tabKey, label]) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setResultFilter(tabKey)}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                    resultFilter === tabKey
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {/* Danh sách target */}
+            <div className="space-y-2.5">
+              {filteredTargets.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-slate-200 px-4 py-6 text-center text-xs text-slate-500">
+                  Không có target nào trong nhóm lọc này.
+                </div>
+              ) : (
+                filteredTargets.map((target) => {
+                  const targetBadge = getPostTargetStatusBadge(target.status);
+                  const fbUrl =
+                    target.fb_permalink_url ||
+                    (target.fb_post_id ? `https://www.facebook.com/${target.fb_post_id}` : null);
+                  const previewText =
+                    target.rendered_message ||
+                    target.variant_message ||
+                    activeCampaign.base_message;
+
+                  return (
+                    <div
+                      key={target.id}
+                      className="rounded-xl border border-slate-200 bg-white p-3.5 text-xs shadow-2xs"
+                    >
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Link
+                              to={`/pages/${target.page_id}`}
+                              className="font-semibold text-indigo-700 hover:underline"
+                            >
+                              {target.page_name || target.page_id}
+                            </Link>
+                            <StatusBadge label={targetBadge.label} tone={targetBadge.tone} />
+                            {target.is_dry_run && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                                DRY_RUN
+                              </span>
+                            )}
+                            {target.scheduled_for && (
+                              <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                                <Clock className="h-3 w-3" />
+                                Lịch: {formatDateTime(target.scheduled_for)}
+                              </span>
+                            )}
+                            {target.published_at && (
+                              <span className="text-[11px] text-emerald-700">
+                                Đăng lúc: {formatDateTime(target.published_at)}
+                              </span>
+                            )}
+                          </div>
+
+                          <p className="line-clamp-3 whitespace-pre-wrap break-words text-slate-700">
+                            {previewText}
+                          </p>
+
+                          {(activeCampaign.link_url || activeCampaign.media_asset_ids.length > 0) && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                              {activeCampaign.link_url && (
+                                <span className="inline-flex items-center gap-1">
+                                  <Link2 className="h-3 w-3" />
+                                  {activeCampaign.link_url}
+                                </span>
+                              )}
+                              {activeCampaign.media_asset_ids.length > 0 && (
+                                <span className="inline-flex items-center gap-1">
+                                  <ImageIcon className="h-3 w-3" />
+                                  {activeCampaign.media_asset_ids.length} media đính kèm
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {target.last_error_message && (
+                            <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                              Lỗi: {target.last_error_message}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-col sm:items-end">
+                          {fbUrl && (
+                            <a
+                              href={fbUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Xem bài trên Facebook
+                            </a>
+                          )}
+
+                          {isFailedTarget(target) && (
+                            <button
+                              type="button"
+                              disabled={busyTargetId === target.id}
+                              onClick={() => void handleRetrySingleTarget(target)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              {busyTargetId === target.id ? 'Đang xử lý...' : 'Thử lại'}
+                            </button>
+                          )}
+
+                          {(target.status === 'scheduled' ||
+                            target.status === 'scheduled_on_fb') && (
+                            <button
+                              type="button"
+                              disabled={busyTargetId === target.id}
+                              onClick={() => void handleCancelSingleTarget(target)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                            >
+                              <XCircle className="h-3.5 w-3.5" />
+                              {busyTargetId === target.id ? 'Đang hủy...' : 'Hủy'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

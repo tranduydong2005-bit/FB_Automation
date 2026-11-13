@@ -448,6 +448,13 @@ export interface FacebookPagePostDto {
   created_time: string | null;
   permalink_url: string | null;
   full_picture: string | null;
+  media_type: string;
+  media_preview_url: string | null;
+  media_source_url: string | null;
+  likes_count: number;
+  comments_count: number;
+  shares_count: number;
+  views_count: number | null;
 }
 
 export interface PageFacebookPostsData {

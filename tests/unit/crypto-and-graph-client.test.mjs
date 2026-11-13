@@ -248,6 +248,18 @@ describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
                   created_time: '2026-10-01T10:00:00+0000',
                   permalink_url: 'https://www.facebook.com/111/posts/222',
                   full_picture: 'https://scontent.example.com/img1.jpg',
+                  attachments: {
+                    data: [
+                      {
+                        media_type: 'photo',
+                        media: { image: { src: 'https://scontent.example.com/img1.jpg' } },
+                        url: 'https://www.facebook.com/111/photos/222',
+                      },
+                    ],
+                  },
+                  reactions: { summary: { total_count: 12 } },
+                  comments: { summary: { total_count: 4 } },
+                  shares: { count: 2 },
                 },
               ],
               paging: {
@@ -285,6 +297,9 @@ describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
     });
     assert.equal(page1.items.length, 1);
     assert.equal(page1.items[0].full_picture, 'https://scontent.example.com/img1.jpg');
+    assert.equal(page1.items[0].reactions?.summary?.total_count, 12);
+    assert.equal(page1.items[0].comments?.summary?.total_count, 4);
+    assert.equal(page1.items[0].shares?.count, 2);
     assert.deepEqual(page1.paging, {
       next_cursor: 'after_cursor_1',
       has_more: true,
@@ -292,7 +307,10 @@ describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
 
     const url1 = new URL(calls[0].url);
     assert.equal(url1.pathname, '/v22.0/111/published_posts');
-    assert.equal(url1.searchParams.get('fields'), 'id,message,created_time,permalink_url,full_picture');
+    assert.equal(
+      url1.searchParams.get('fields'),
+      'id,message,created_time,permalink_url,full_picture,attachments{media_type,media,url},reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0),shares'
+    );
     assert.equal(url1.searchParams.get('limit'), '5');
     assert.equal(url1.searchParams.get('after'), null);
     assert.equal(url1.searchParams.get('appsecret_proof'), expectedProof);

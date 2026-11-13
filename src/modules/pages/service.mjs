@@ -825,13 +825,74 @@ export async function listPageFacebookPostsForUser({
       ? graphRes.items
       : [];
 
-  const items = rawItems.map((post) => ({
-    id: post.id,
-    message: typeof post.message === 'string' ? post.message : null,
-    created_time: post.created_time ?? null,
-    permalink_url: post.permalink_url ?? null,
-    full_picture: post.full_picture ?? null,
-  }));
+  const fbPostIds = rawItems
+    .map((post) => post?.id)
+    .filter((id) => typeof id === 'string' && id.length > 0);
+
+  const viewsByFbPostId = new Map();
+  if (fbPostIds.length > 0) {
+    const insightsRes = await dbPool.query(
+      `SELECT DISTINCT ON (fb_post_id)
+         fb_post_id,
+         reach_count
+       FROM post_insights_history
+       WHERE page_id = $1
+         AND fb_post_id = ANY($2::text[])
+         AND is_dry_run = FALSE
+       ORDER BY fb_post_id, fetched_at DESC`,
+      [pageId, fbPostIds]
+    );
+    for (const row of insightsRes.rows) {
+      viewsByFbPostId.set(
+        row.fb_post_id,
+        row.reach_count === null || row.reach_count === undefined ? null : Number(row.reach_count)
+      );
+    }
+  }
+
+  const items = rawItems.map((post) => {
+    const firstAttachment =
+      Array.isArray(post?.attachments?.data) && post.attachments.data.length > 0
+        ? post.attachments.data[0]
+        : null;
+
+    const rawMediaType =
+      typeof firstAttachment?.media_type === 'string' && firstAttachment.media_type.trim()
+        ? firstAttachment.media_type.trim()
+        : post.full_picture
+          ? 'photo'
+          : 'text';
+
+    const mediaPreviewUrl =
+      (typeof post.full_picture === 'string' && post.full_picture) ||
+      (typeof firstAttachment?.media?.image?.src === 'string' && firstAttachment.media.image.src) ||
+      null;
+
+    const mediaSourceUrl =
+      (typeof firstAttachment?.media?.source === 'string' && firstAttachment.media.source) ||
+      (typeof firstAttachment?.url === 'string' && firstAttachment.url) ||
+      null;
+
+    const likesCount = Number(post?.reactions?.summary?.total_count ?? 0) || 0;
+    const commentsCount = Number(post?.comments?.summary?.total_count ?? 0) || 0;
+    const sharesCount = Number(post?.shares?.count ?? 0) || 0;
+    const viewsCount = viewsByFbPostId.has(post.id) ? viewsByFbPostId.get(post.id) : null;
+
+    return {
+      id: post.id,
+      message: typeof post.message === 'string' ? post.message : null,
+      created_time: post.created_time ?? null,
+      permalink_url: post.permalink_url ?? null,
+      full_picture: post.full_picture ?? null,
+      media_type: rawMediaType,
+      media_preview_url: mediaPreviewUrl,
+      media_source_url: mediaSourceUrl,
+      likes_count: likesCount,
+      comments_count: commentsCount,
+      shares_count: sharesCount,
+      views_count: viewsCount,
+    };
+  });
 
   const paging = graphRes?.paging || {};
   return {

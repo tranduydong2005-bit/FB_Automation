@@ -10,17 +10,22 @@ import {
   Clock,
   CopyPlus,
   ExternalLink,
+  Eye,
   FileText,
   Globe,
   History,
   Info,
+  MessageCircle,
   PlayCircle,
   Plus,
   RefreshCw,
+  Share2,
   ShieldAlert,
   SlidersHorizontal,
+  ThumbsUp,
   Trash2,
   TrendingUp,
+  Video,
   X,
 } from 'lucide-react';
 import { PageConfigDrawer } from '../components/PageConfigDrawer';
@@ -78,7 +83,9 @@ export function PageDetailPage() {
   const [loadingPage, setLoadingPage] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'posts' | 'facebook_posts' | 'insights_alerts'>('posts');
+  const [activeTab, setActiveTab] = useState<'facebook_posts' | 'posts' | 'insights_alerts'>(
+    'facebook_posts'
+  );
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   // Header action states
@@ -641,18 +648,6 @@ export function PageDetailPage() {
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200">
         <button
           type="button"
-          onClick={() => setActiveTab('posts')}
-          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-            activeTab === 'posts'
-              ? 'border-indigo-600 text-indigo-700'
-              : 'border-transparent text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <FileText className="h-4 w-4" />
-          Bài viết của Page
-        </button>
-        <button
-          type="button"
           onClick={() => setActiveTab('facebook_posts')}
           className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
             activeTab === 'facebook_posts'
@@ -661,7 +656,19 @@ export function PageDetailPage() {
           }`}
         >
           <Globe className="h-4 w-4" />
-          Bài đã đăng trên Facebook
+          Bài viết đã đăng
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('posts')}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            activeTab === 'posts'
+              ? 'border-indigo-600 text-indigo-700'
+              : 'border-transparent text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <FileText className="h-4 w-4" />
+          Lịch sử tạo & Lên lịch
         </button>
         <button
           type="button"
@@ -828,88 +835,183 @@ export function PageDetailPage() {
                 </div>
               )}
 
-              {fbPosts.map((fbPost) => (
-                <div
-                  key={fbPost.id}
-                  className={`rounded-xl border bg-white p-4 shadow-sm transition-colors ${
-                    fbSelectMode && selectedFbPostIds.includes(fbPost.id)
-                      ? 'border-indigo-300 ring-1 ring-indigo-200'
-                      : 'border-slate-200'
-                  }`}
-                >
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-                    {fbSelectMode && isAdmin && (
-                      <label className="flex shrink-0 cursor-pointer items-center pt-0.5">
-                        <input
-                          type="checkbox"
-                          checked={selectedFbPostIds.includes(fbPost.id)}
-                          onChange={() => toggleFbPostSelection(fbPost.id)}
-                          className="h-4 w-4 rounded border-slate-300 text-indigo-600"
-                        />
-                      </label>
-                    )}
-                    <div className="min-w-0 flex-1 space-y-2">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700">
-                          ID: {fbPost.id}
-                        </span>
-                        {fbPost.created_time && (
-                          <span className="inline-flex items-center gap-1">
-                            <Clock className="h-3 w-3" />
-                            {formatDateTime(fbPost.created_time)}
-                          </span>
+              {fbPosts.map((fbPost) => {
+                const previewImg = fbPost.media_preview_url || fbPost.full_picture;
+                const isVideo = fbPost.media_type === 'video';
+                const mediaTypeLabel =
+                  fbPost.media_type === 'video'
+                    ? 'Video'
+                    : fbPost.media_type === 'photo'
+                      ? 'Ảnh'
+                      : fbPost.media_type === 'share'
+                        ? 'Chia sẻ'
+                        : 'Văn bản';
+
+                return (
+                  <div
+                    key={fbPost.id}
+                    className={`rounded-xl border bg-white p-4 shadow-sm transition-colors ${
+                      fbSelectMode && selectedFbPostIds.includes(fbPost.id)
+                        ? 'border-indigo-300 ring-1 ring-indigo-200'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+                      {fbSelectMode && isAdmin && (
+                        <label className="flex shrink-0 cursor-pointer items-center pt-1">
+                          <input
+                            type="checkbox"
+                            checked={selectedFbPostIds.includes(fbPost.id)}
+                            onChange={() => toggleFbPostSelection(fbPost.id)}
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                          />
+                        </label>
+                      )}
+
+                      <div className="min-w-0 flex-1 space-y-3">
+                        {/* Header kiểu bài đăng Facebook */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">
+                              {page.page_name.slice(0, 2).toUpperCase()}
+                            </div>
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-slate-900">
+                                  {page.page_name}
+                                </span>
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                                  {mediaTypeLabel}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                                {fbPost.created_time && (
+                                  <span className="inline-flex items-center gap-1">
+                                    <Clock className="h-3 w-3" />
+                                    {formatDateTime(fbPost.created_time)}
+                                  </span>
+                                )}
+                                <span>•</span>
+                                <span className="font-mono text-[11px]">ID: {fbPost.id}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Nội dung bài viết */}
+                        {fbPost.message ? (
+                          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-800">
+                            {fbPost.message}
+                          </p>
+                        ) : (
+                          <p className="text-xs italic text-slate-400">
+                            (Bài viết không có nội dung văn bản)
+                          </p>
                         )}
+
+                        {/* Xem trước ảnh / video */}
+                        {isVideo && fbPost.media_source_url ? (
+                          <div className="overflow-hidden rounded-lg border border-slate-200 bg-black">
+                            <video
+                              controls
+                              preload="metadata"
+                              poster={previewImg || undefined}
+                              src={fbPost.media_source_url}
+                              className="max-h-80 w-full object-contain"
+                            />
+                          </div>
+                        ) : previewImg ? (
+                          <div className="relative inline-block overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
+                            <img
+                              src={previewImg}
+                              alt="Xem trước media bài viết Facebook"
+                              loading="lazy"
+                              className="max-h-72 rounded-lg object-cover"
+                            />
+                            {isVideo && (
+                              <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white">
+                                <Video className="h-3 w-3" />
+                                Video
+                              </span>
+                            )}
+                          </div>
+                        ) : null}
+
+                        {/* Hàng chỉ số View · Like · Comment · Share */}
+                        <div className="flex flex-wrap items-center gap-4 border-t border-slate-100 pt-2.5 text-xs text-slate-600">
+                          <span className="inline-flex items-center gap-1.5" title="Lượt tiếp cận / View (từ snapshot Insights)">
+                            <Eye className="h-3.5 w-3.5 text-slate-400" />
+                            <span>View:</span>
+                            <strong className="text-slate-800">
+                              {fbPost.views_count !== null
+                                ? fbPost.views_count.toLocaleString('vi-VN')
+                                : '—'}
+                            </strong>
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <ThumbsUp className="h-3.5 w-3.5 text-sky-600" />
+                            <span>Like:</span>
+                            <strong className="text-slate-800">
+                              {fbPost.likes_count.toLocaleString('vi-VN')}
+                            </strong>
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
+                            <span>Comment:</span>
+                            <strong className="text-slate-800">
+                              {fbPost.comments_count.toLocaleString('vi-VN')}
+                            </strong>
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <Share2 className="h-3.5 w-3.5 text-indigo-600" />
+                            <span>Share:</span>
+                            <strong className="text-slate-800">
+                              {fbPost.shares_count.toLocaleString('vi-VN')}
+                            </strong>
+                          </span>
+                        </div>
                       </div>
 
-                      {fbPost.message ? (
-                        <p className="whitespace-pre-wrap break-words text-sm text-slate-800">
-                          {fbPost.message}
-                        </p>
-                      ) : (
-                        <p className="text-xs italic text-slate-400">
-                          (Bài viết không có nội dung văn bản)
-                        </p>
-                      )}
+                      {/* Các nút thao tác */}
+                      <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-col lg:items-end">
+                        {fbPost.permalink_url && (
+                          <a
+                            href={fbPost.permalink_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            Mở trên Facebook
+                          </a>
+                        )}
 
-                      {fbPost.full_picture && (
-                        <div className="pt-1">
-                          <img
-                            src={fbPost.full_picture}
-                            alt="Ảnh đính kèm bài viết Facebook"
-                            loading="lazy"
-                            className="max-h-60 rounded-lg border border-slate-200 object-cover"
-                          />
-                        </div>
-                      )}
-                    </div>
+                        {canCreatePost && (
+                          <button
+                            type="button"
+                            onClick={() => handleReuseFacebookPost(fbPost)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                          >
+                            <CopyPlus className="h-3.5 w-3.5" />
+                            Dùng lại nội dung
+                          </button>
+                        )}
 
-                    <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-col sm:items-end">
-                      {fbPost.permalink_url && (
-                        <a
-                          href={fbPost.permalink_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          Mở trên Facebook
-                        </a>
-                      )}
-
-                      {canCreatePost && (
-                        <button
-                          type="button"
-                          onClick={() => handleReuseFacebookPost(fbPost)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
-                        >
-                          <CopyPlus className="h-3.5 w-3.5" />
-                          Dùng lại nội dung
-                        </button>
-                      )}
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkDeleteFbPosts([fbPost])}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Xóa trên Facebook
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
 
               {fbHasMore && fbNextCursor && (
                 <div className="flex justify-center pt-1">

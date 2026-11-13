@@ -853,12 +853,36 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
                     created_time: '2026-10-10T09:00:00+0000',
                     permalink_url: 'https://www.facebook.com/page1/posts/1',
                     full_picture: 'https://scontent.example.com/old1.jpg',
+                    attachments: {
+                      data: [
+                        {
+                          media_type: 'photo',
+                          media: { image: { src: 'https://scontent.example.com/old1.jpg' } },
+                          url: 'https://www.facebook.com/page1/photos/1',
+                        },
+                      ],
+                    },
+                    reactions: { summary: { total_count: 15 } },
+                    comments: { summary: { total_count: 3 } },
+                    shares: { count: 2 },
                   },
                   {
                     id: `${testPrefix}_fb_page_1_post_2`,
                     message: 'Bài viết cũ trên Facebook #2',
                     created_time: '2026-10-09T09:00:00+0000',
                     permalink_url: 'https://www.facebook.com/page1/posts/2',
+                    attachments: {
+                      data: [
+                        {
+                          media_type: 'video',
+                          media: {
+                            image: { src: 'https://scontent.example.com/video-thumb.jpg' },
+                            source: 'https://video.example.com/clip.mp4',
+                          },
+                          url: 'https://www.facebook.com/page1/videos/2',
+                        },
+                      ],
+                    },
                   },
                 ],
                 paging: {
@@ -945,7 +969,24 @@ describe('Integration Test (fb_automation_test): Module 1 Auth, OAuth & Pages', 
       assert.equal(livePage1Body.data.simulated_dry_run, false);
       assert.equal(livePage1Body.data.items.length, 2);
       assert.equal(livePage1Body.data.items[0].full_picture, 'https://scontent.example.com/old1.jpg');
+      assert.equal(livePage1Body.data.items[0].media_type, 'photo');
+      assert.equal(livePage1Body.data.items[0].media_preview_url, 'https://scontent.example.com/old1.jpg');
+      assert.equal(livePage1Body.data.items[0].media_source_url, 'https://www.facebook.com/page1/photos/1');
+      assert.equal(livePage1Body.data.items[0].likes_count, 15);
+      assert.equal(livePage1Body.data.items[0].comments_count, 3);
+      assert.equal(livePage1Body.data.items[0].shares_count, 2);
+      assert.equal(livePage1Body.data.items[0].views_count, null);
       assert.equal(livePage1Body.data.items[1].full_picture, null);
+      assert.equal(livePage1Body.data.items[1].media_type, 'video');
+      assert.equal(
+        livePage1Body.data.items[1].media_preview_url,
+        'https://scontent.example.com/video-thumb.jpg'
+      );
+      assert.equal(livePage1Body.data.items[1].media_source_url, 'https://video.example.com/clip.mp4');
+      assert.equal(livePage1Body.data.items[1].likes_count, 0);
+      assert.equal(livePage1Body.data.items[1].comments_count, 0);
+      assert.equal(livePage1Body.data.items[1].shares_count, 0);
+      assert.equal(livePage1Body.data.items[1].views_count, null);
       assert.deepEqual(livePage1Body.data.pagination, {
         limit: 2,
         has_more: true,

@@ -709,8 +709,8 @@ export function createGraphClient({
   /**
    * Lấy danh sách bài đã đăng trên Page (`GET /{page-id}/published_posts`),
    * hỗ trợ phân trang cursor `after` và trả về `{ items, paging }`.
-   * Lưu ý: danh sách fields (`id,message,created_time,permalink_url,full_picture`) cần đối chiếu tài liệu Meta
-   * theo phiên bản Graph API thực tế (một số loại bài/quyền có thể không trả về `full_picture`).
+   * Lưu ý: danh sách fields (`id,message,created_time,permalink_url,full_picture,attachments{media_type,media,url},reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0),shares`)
+   * cần đối chiếu tài liệu Meta theo phiên bản Graph API thực tế (một số loại bài/quyền có thể không trả về đầy đủ `full_picture` hoặc `attachments`).
    */
   async function listPublishedPosts({
     fbPageId,
@@ -721,7 +721,10 @@ export function createGraphClient({
   }) {
     const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
     const url = new URL(`${versionPrefix}/${encodeURIComponent(String(fbPageId))}/published_posts`);
-    url.searchParams.set('fields', 'id,message,created_time,permalink_url,full_picture');
+    url.searchParams.set(
+      'fields',
+      'id,message,created_time,permalink_url,full_picture,attachments{media_type,media,url},reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0),shares'
+    );
     url.searchParams.set('limit', String(limit));
     if (after) {
       url.searchParams.set('after', String(after));

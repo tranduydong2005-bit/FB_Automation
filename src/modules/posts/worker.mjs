@@ -1144,11 +1144,35 @@ export async function processPostPublishPageJob({
       });
     }
 
+    let fbPermalinkUrl = null;
+    if (typeof graphClient.getNodePermalink === 'function') {
+      try {
+        fbPermalinkUrl = await graphClient.getNodePermalink({
+          nodeId: fbPostId,
+          pageAccessToken,
+          signal: job?.signal,
+        });
+      } catch {
+        // Best-effort: không làm fail job nếu Meta chưa kịp trả permalink_url
+        fbPermalinkUrl = null;
+      }
+    }
+
+    if (
+      !fbPermalinkUrl &&
+      postType === 'video' &&
+      !fbPostId.includes('_') &&
+      page.fb_page_id
+    ) {
+      fbPermalinkUrl = `https://www.facebook.com/${page.fb_page_id}/videos/${fbPostId}`;
+    }
+
     await withTransaction(dbPool, async (client) => {
       await client.query(
         `UPDATE post_targets
          SET status = 'published',
              fb_post_id = $2,
+             fb_permalink_url = COALESCE($3, fb_permalink_url),
              published_at = NOW(),
              needs_reconcile = FALSE,
              publishing_lease_expires_at = NULL,
@@ -1158,12 +1182,17 @@ export async function processPostPublishPageJob({
              last_error_message = NULL,
              updated_at = NOW()
          WHERE id = $1`,
-        [target.id, fbPostId]
+        [target.id, fbPostId, fbPermalinkUrl]
       );
       await syncMasterPostStatus(client, target.post_id);
     });
 
-    return { outcome: 'published_real', target_id: target.id, fb_post_id: fbPostId };
+    return {
+      outcome: 'published_real',
+      target_id: target.id,
+      fb_post_id: fbPostId,
+      fb_permalink_url: fbPermalinkUrl,
+    };
   } catch (err) {
     if (abortTriggered || job?.signal?.aborted) {
       await markTargetNeedsReconcileOnTimeout(dbPool, target.id, 'JOB_SIGNAL_ABORTED_IN_ERROR');

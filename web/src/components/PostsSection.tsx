@@ -4,6 +4,7 @@ import {
   Ban,
   CalendarClock,
   CheckCircle2,
+  ExternalLink,
   Eye,
   Layers,
   Pencil,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
+  buildFacebookPostUrl,
   formatApiError,
   loadAllPageGroupsCatalog,
   loadAllPagesCatalog,
@@ -1350,6 +1352,21 @@ export function PostsSection({
                                   <span className="font-mono text-slate-900">
                                     {target.fb_post_id || '—'}
                                   </span>
+                                  {(() => {
+                                    const fbUrl = buildFacebookPostUrl(target, viewingPost.post_type);
+                                    if (!fbUrl) return null;
+                                    return (
+                                      <a
+                                        href={fbUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="ml-2 inline-flex items-center gap-1 font-medium text-indigo-700 hover:underline"
+                                      >
+                                        <ExternalLink className="h-3 w-3" />
+                                        Xem bài trên Facebook
+                                      </a>
+                                    );
+                                  })()}
                                 </div>
                                 <div>
                                   <strong>Mode:</strong> {target.schedule_mode || '—'}

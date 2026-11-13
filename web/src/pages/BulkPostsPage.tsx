@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
+  buildFacebookPostUrl,
   formatApiError,
   getPagePreflightIssue,
   loadAllPageGroupsCatalog,
@@ -1233,9 +1234,7 @@ export function BulkPostsPage() {
               ) : (
                 filteredTargets.map((target) => {
                   const targetBadge = getPostTargetStatusBadge(target.status);
-                  const fbUrl =
-                    target.fb_permalink_url ||
-                    (target.fb_post_id ? `https://www.facebook.com/${target.fb_post_id}` : null);
+                  const fbUrl = buildFacebookPostUrl(target, activeCampaign.post_type);
                   const previewText =
                     target.rendered_message ||
                     target.variant_message ||

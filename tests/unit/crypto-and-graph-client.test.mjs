@@ -329,4 +329,44 @@ describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
     const url2 = new URL(calls[1].url);
     assert.equal(url2.searchParams.get('after'), 'after_cursor_1');
   });
+
+  it('6. getNodePermalink lấy permalink_url (chuẩn hóa relative path /page/videos/id)', async () => {
+    const config = makeUnitConfig();
+    const calls = [];
+    const pageToken = 'EAAG_page_token_mock_xyz';
+
+    const client = createGraphClient({
+      config,
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), headers: init.headers });
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/99887766')) {
+          return new Response(
+            JSON.stringify({ id: '99887766', permalink_url: '/111/videos/99887766/' }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ id: '111_222', permalink_url: 'https://www.facebook.com/111/posts/222' }),
+          { status: 200 }
+        );
+      },
+    });
+
+    const videoPermalink = await client.getNodePermalink({
+      nodeId: '99887766',
+      pageAccessToken: pageToken,
+    });
+    assert.equal(videoPermalink, 'https://www.facebook.com/111/videos/99887766/');
+
+    const postPermalink = await client.getNodePermalink({
+      nodeId: '111_222',
+      pageAccessToken: pageToken,
+    });
+    assert.equal(postPermalink, 'https://www.facebook.com/111/posts/222');
+
+    const reqUrl = new URL(calls[0].url);
+    assert.equal(reqUrl.searchParams.get('fields'), 'permalink_url');
+    assert.equal(calls[0].headers.Authorization, `Bearer ${pageToken}`);
+  });
 });

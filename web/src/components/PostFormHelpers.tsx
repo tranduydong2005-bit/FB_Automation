@@ -1,8 +1,24 @@
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Check, Film, FolderKanban, Image as ImageIcon, RefreshCw, Search, Upload, X } from 'lucide-react';
 import { ApiError, mediaApi, pageGroupsApi, pagesApi } from '../lib/api';
-import type { FbPage, MediaAsset, PageGroup, PostType } from '../types/api';
+import type { FbPage, MediaAsset, PageGroup, PostTargetDto, PostType } from '../types/api';
 import { formatBytes, getPageStatusBadge, StatusBadge } from './StatusBadge';
+
+export function buildFacebookPostUrl(
+  target: Pick<PostTargetDto, 'fb_permalink_url' | 'fb_post_id' | 'fb_page_id'>,
+  postType?: PostType
+): string | null {
+  if (target.fb_permalink_url) {
+    return target.fb_permalink_url;
+  }
+  if (!target.fb_post_id) {
+    return null;
+  }
+  if (postType === 'video' && !target.fb_post_id.includes('_') && target.fb_page_id) {
+    return `https://www.facebook.com/${target.fb_page_id}/videos/${target.fb_post_id}`;
+  }
+  return `https://www.facebook.com/${target.fb_post_id}`;
+}
 
 export function formatApiError(err: unknown, fallback: string): string {
   if (!(err instanceof ApiError)) {

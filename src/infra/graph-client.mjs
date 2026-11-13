@@ -908,6 +908,36 @@ export function createGraphClient({
   }
 
   /**
+   * Lấy `permalink_url` của 1 post/video/photo trên Facebook (`GET /{fb_post_id}?fields=permalink_url`).
+   * Dùng best-effort ngay sau khi publish thật thành công.
+   */
+  async function getNodePermalink({ nodeId, pageAccessToken, signal = undefined }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(nodeId))}`);
+    url.searchParams.set('fields', 'permalink_url');
+    url.searchParams.set('appsecret_proof', proof);
+
+    const payload = await requestJson({
+      method: 'GET',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'GET /{fb-post-id}?fields=permalink_url',
+      signal,
+    });
+
+    if (typeof payload?.permalink_url === 'string' && payload.permalink_url.trim()) {
+      const raw = payload.permalink_url.trim();
+      if (raw.startsWith('/')) {
+        return `https://www.facebook.com${raw}`;
+      }
+      return raw;
+    }
+    return null;
+  }
+
+  /**
    * Hủy đăng ký nhận webhook Page qua `DELETE /{fb_page_id}/subscribed_apps`.
    */
   async function unsubscribePageWebhook({ fbPageId, pageAccessToken, signal = undefined }) {
@@ -940,6 +970,7 @@ export function createGraphClient({
     deleteNode,
     listPublishedPosts,
     listScheduledPosts,
+    getNodePermalink,
     getPostEngagementSummary,
     getPostInsightsMetrics,
     subscribePageWebhook,

@@ -212,7 +212,7 @@ describe('Integration Test (fb_automation_test): Module 3 Media, Schedule, Recur
           return new Response(
             JSON.stringify({
               upload_session_id: `sess_${testSuffix}`,
-              video_id: `fb_vid_${testSuffix}`,
+              video_id: `99887766${graphCalls.length}`,
               start_offset: '0',
               end_offset: String(Math.ceil(fileSize / 2)),
             }),
@@ -245,6 +245,24 @@ describe('Integration Test (fb_automation_test): Module 3 Media, Schedule, Recur
             headers: { 'content-type': 'application/json' },
           });
         }
+      }
+
+      if (method === 'GET' && u.searchParams.get('fields') === 'permalink_url') {
+        const nodeId = u.pathname.split('/').pop();
+        if (nodeId && nodeId.startsWith('pg_')) {
+          return new Response(
+            JSON.stringify({
+              id: nodeId,
+              permalink_url: `https://www.facebook.com/page1/posts/${nodeId}`,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        // Mô phỏng video mới upload chưa có permalink_url ngay -> worker tự fallback /<fb_page_id>/videos/<video_id>
+        return new Response(JSON.stringify({ error: { message: 'Not ready yet' } }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
       }
 
       if (method === 'DELETE') {
@@ -664,6 +682,10 @@ describe('Integration Test (fb_automation_test): Module 3 Media, Schedule, Recur
     assert.equal(photoOut.outcome, 'published_real');
     assert.equal(graphCalls.some((c) => c.kind === 'photos' && c.isUnpublished === false), true);
     assert.match(photoOut.fb_post_id, /^pg_/);
+    assert.equal(
+      photoOut.fb_permalink_url,
+      `https://www.facebook.com/page1/posts/${photoOut.fb_post_id}`
+    );
 
     // 2c. Real `multi_photo` (2 ảnh `published=false` + `/feed` với `attached_media`)
     graphCalls.length = 0;
@@ -723,6 +745,15 @@ describe('Integration Test (fb_automation_test): Module 3 Media, Schedule, Recur
       graphCalls.filter((c) => c.kind === 'videos').map((c) => c.uploadPhase),
       ['start', 'transfer', 'transfer', 'finish']
     );
+    assert.equal(
+      vidOut.fb_permalink_url,
+      `https://www.facebook.com/pg_m3_1_${testSuffix}/videos/${vidOut.fb_post_id}`
+    );
+    const vidTargetRow = await pool.query(
+      `SELECT fb_permalink_url FROM post_targets WHERE id = $1`,
+      [vidTargetId]
+    );
+    assert.equal(vidTargetRow.rows[0].fb_permalink_url, vidOut.fb_permalink_url);
 
     // 2e. Truyền `job.signal` xuống `graphClient` hủy ngay chunk transfer video khi timeout
     slowAbortVideo = true;

@@ -503,7 +503,7 @@ async function run() {
       await page.waitForTimeout(500);
     });
 
-    await step('5b. /bulk-posts P1 (nhãn tiếng Việt, quota, vô hiệu hóa Page tạm dừng, ước tính, biến mẫu chuẩn, Review Modal)', async () => {
+    await step('5b. /bulk-posts P0+P1+P2 (mẫu/nháp, quota, ước tính, thanh tóm tắt, Review Modal, bảng kết quả)', async () => {
       await page.getByRole('navigation').getByRole('link', { name: 'Đăng hàng loạt' }).click();
       await page.waitForURL('**/bulk-posts');
       await page.getByRole('heading', { name: 'Đăng hàng loạt (Bulk Posts)' }).waitFor();
@@ -515,6 +515,12 @@ async function run() {
 
       await page.getByPlaceholder('VD: Ra mắt bộ sưu tập tháng 11...').fill(`${testPrefix} Bulk Campaign`);
       await page.locator('textarea').first().fill('Xin chào {{page_name}} - {{branch_name}}!');
+
+      // P2 (13): Lưu thành mẫu
+      await page.getByRole('button', { name: 'Lưu thành mẫu' }).click();
+      await page.getByPlaceholder('Đặt tên mẫu (VD: Khai trương cuối tuần)...').fill(`${testPrefix} Mẫu Chuẩn`);
+      await page.getByRole('button', { name: 'Lưu mẫu', exact: true }).click();
+      await page.getByText(`Đã lưu mẫu "${testPrefix} Mẫu Chuẩn".`).waitFor();
 
       // P1 (7) & (8): hiển thị quota "đã dùng/tổng", vô hiệu hóa Page tạm dừng kèm lý do
       await page.getByText(/Quota hôm nay:\s*0\//).first().waitFor();
@@ -531,9 +537,14 @@ async function run() {
       await page.getByText(`Xin chào ${testPrefix} Page Một - Hà Nội!`).waitFor();
       await page.getByText(/Tất cả 2 Page đã chọn đều hợp lệ/i).waitFor();
 
+      // P2 (11): Thanh tóm tắt cố định
+      const summaryBar = page.getByLabel('Thanh tóm tắt chiến dịch');
+      await summaryBar.getByText('2/50 Page').waitFor();
+      await summaryBar.getByText('Sẵn sàng gửi').waitFor();
+
       // P0 (2) + (1): kiểm tra nút chính ghi rõ số page + nút Chạy thử (dry run) mở hộp thoại xem lại
-      await page.getByRole('button', { name: 'Chạy mô phỏng (2 Page)' }).waitFor();
-      await page.getByRole('button', { name: 'Chạy thử (dry run)' }).click();
+      await summaryBar.getByRole('button', { name: 'Chạy mô phỏng (2 Page)' }).waitFor();
+      await summaryBar.getByRole('button', { name: 'Chạy thử (dry run)' }).click();
       const reviewDialog = page.getByRole('dialog');
       await reviewDialog.waitFor();
       await reviewDialog.getByText(`Xin chào ${testPrefix} Page Một - Hà Nội!`).waitFor();
@@ -543,6 +554,12 @@ async function run() {
       await page.getByText(/Đã khởi tạo thành công chiến dịch/i).waitFor({ timeout: 5000 });
       await page.getByRole('heading', { name: 'Kết quả & Tiến độ chiến dịch Bulk' }).waitFor();
       await page.getByRole('button', { name: /Tất cả \(2\)/i }).waitFor();
+
+      // P2 (12): Bảng kết quả theo từng Page
+      const resultTable = page.getByRole('table', { name: 'Bảng kết quả theo từng Page' });
+      await resultTable.waitFor();
+      await resultTable.getByRole('link', { name: `${testPrefix} Page Một` }).waitFor();
+      await resultTable.getByRole('link', { name: `${testPrefix} Page Hai` }).waitFor();
     });
 
     await step('5c. /schedules tạo lịch định kỳ, bật/tắt is_active, xóa lịch', async () => {

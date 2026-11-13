@@ -577,12 +577,21 @@ export function UsersPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setUserModalOpen(false)}
+                onClick={() => {
+                  setUserModalOpen(false);
+                  setErrorMsg(null);
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {errorMsg && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {errorMsg}
+              </div>
+            )}
 
             {!editingUser && (
               <div>
@@ -690,12 +699,21 @@ export function UsersPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setPermUser(null)}
+                onClick={() => {
+                  setPermUser(null);
+                  setErrorMsg(null);
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {errorMsg && (
+              <div className="mx-5 mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {errorMsg}
+              </div>
+            )}
 
             <div className="border-b border-slate-200 bg-slate-50 px-5 py-3">
               <div className="relative max-w-sm">

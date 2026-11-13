@@ -1030,7 +1030,10 @@ export function PostsSection({
               </h3>
               <button
                 type="button"
-                onClick={() => setEditorOpen(false)}
+                onClick={() => {
+                  setEditorOpen(false);
+                  setErrorMsg('');
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
@@ -1038,6 +1041,11 @@ export function PostsSection({
             </div>
 
             <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
+              {errorMsg && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="sm:col-span-2">
                   <label className="mb-1 block font-medium text-slate-700">
@@ -1416,12 +1424,20 @@ export function PostsSection({
               <h3 className="text-base font-semibold text-slate-900">Đăng bài ngay</h3>
               <button
                 type="button"
-                onClick={() => setPublishModalPost(null)}
+                onClick={() => {
+                  setPublishModalPost(null);
+                  setErrorMsg('');
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {errorMsg && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {errorMsg}
+              </div>
+            )}
             <p className="text-slate-600">
               Hệ thống đang ở chế độ{' '}
               <strong>{dryRun ? 'DRY_RUN (mô phỏng)' : 'LIVE (đăng thật)'}</strong>. Bài viết:{' '}
@@ -1487,12 +1503,21 @@ export function PostsSection({
               <h3 className="text-base font-semibold text-slate-900">Hẹn lịch bài viết</h3>
               <button
                 type="button"
-                onClick={() => setScheduleModalPost(null)}
+                onClick={() => {
+                  setScheduleModalPost(null);
+                  setErrorMsg('');
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {errorMsg && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {errorMsg}
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block font-medium text-slate-700">Chế độ hẹn lịch</label>

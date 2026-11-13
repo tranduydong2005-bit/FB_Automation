@@ -503,29 +503,32 @@ async function run() {
       await page.waitForTimeout(500);
     });
 
-    await step('5b. /bulk-posts Pre-flight Check, Live Preview, Review Modal, gửi DRY_RUN và xem khối kết quả', async () => {
+    await step('5b. /bulk-posts P1 (nhãn tiếng Việt, quota, vô hiệu hóa Page tạm dừng, ước tính, biến mẫu chuẩn, Review Modal)', async () => {
       await page.getByRole('navigation').getByRole('link', { name: 'Đăng hàng loạt' }).click();
       await page.waitForURL('**/bulk-posts');
       await page.getByRole('heading', { name: 'Đăng hàng loạt (Bulk Posts)' }).waitFor();
 
       // P0 (3): không mặc định "immediate" & P0 (4): nút bị khóa phải hiện lý do
-      const modeSelect = page.locator('section select').nth(1);
+      const modeSelect = page.locator('#bulk-schedule-mode');
       assert.notEqual(await modeSelect.inputValue(), 'immediate');
       await page.getByText(/Lý do nút đang bị khóa:/i).waitFor();
 
       await page.getByPlaceholder('VD: Ra mắt bộ sưu tập tháng 11...').fill(`${testPrefix} Bulk Campaign`);
-      await page.locator('textarea').first().fill('Xin chào {{ten_page}} - {{branch_name}}!');
+      await page.locator('textarea').first().fill('Xin chào {{page_name}} - {{branch_name}}!');
 
-      // Chọn cả Page Tạm Dừng để kiểm tra Pre-flight Check
+      // P1 (7) & (8): hiển thị quota "đã dùng/tổng", vô hiệu hóa Page tạm dừng kèm lý do
+      await page.getByText(/Quota hôm nay:\s*0\//).first().waitFor();
+      const pausedCheckbox = page.locator('label').filter({ hasText: `${testPrefix} Page Tạm Dừng` }).locator('input[type="checkbox"]');
+      assert.equal(await pausedCheckbox.isDisabled(), true);
+      await page.getByText(/Đang tạm dừng đăng tự động/i).first().waitFor();
+
+      // Chọn 2 Page hợp lệ
       await page.locator('label').filter({ hasText: `${testPrefix} Page Một` }).locator('input[type="checkbox"]').check();
       await page.locator('label').filter({ hasText: `${testPrefix} Page Hai` }).locator('input[type="checkbox"]').check();
-      await page.locator('label').filter({ hasText: `${testPrefix} Page Tạm Dừng` }).locator('input[type="checkbox"]').check();
 
-      // Xác nhận Live Preview render biến mẫu {{ten_page}}
+      // P1 (6) & (10): ước tính hoàn tất & Live Preview render biến mẫu {{page_name}}
+      await page.getByText(/Ước tính thời gian hoàn tất/i).waitFor();
       await page.getByText(`Xin chào ${testPrefix} Page Một - Hà Nội!`).waitFor();
-
-      // Xác nhận Pre-flight phát hiện Page không hợp lệ & bấm 1 click bỏ chọn
-      await page.getByRole('button', { name: /Bỏ chọn các Page không hợp lệ/i }).click();
       await page.getByText(/Tất cả 2 Page đã chọn đều hợp lệ/i).waitFor();
 
       // P0 (2) + (1): kiểm tra nút chính ghi rõ số page + nút Chạy thử (dry run) mở hộp thoại xem lại

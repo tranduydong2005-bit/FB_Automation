@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Check, Film, FolderKanban, Image as ImageIcon, RefreshCw, Search, Upload, X } from 'lucide-react';
 import { ApiError, mediaApi, pageGroupsApi, pagesApi } from '../lib/api';
-import type { FbPage, MediaAsset, PageGroup, PostTargetDto, PostType } from '../types/api';
+import type { FbPage, MediaAsset, PageGroup, PostTargetDto, PostType, QuotaToday } from '../types/api';
 import { formatBytes, getPageStatusBadge, StatusBadge } from './StatusBadge';
 
 export function buildFacebookPostUrl(
@@ -146,22 +146,22 @@ export function validatePostContentClient({
   const link = linkUrl.trim();
 
   if (postType === 'text') {
-    if (!msg) return 'Bài text bắt buộc có nội dung (base_message).';
-    if (link) return 'Bài text không được có link_url (hãy chọn loại link).';
-    if (mediaAssetIds.length > 0) return 'Bài text không đính kèm media.';
+    if (!msg) return 'Bài văn bản bắt buộc có nội dung.';
+    if (link) return 'Bài văn bản không được kèm đường dẫn liên kết (hãy chọn loại Liên kết).';
+    if (mediaAssetIds.length > 0) return 'Bài văn bản không đính kèm media.';
   } else if (postType === 'link') {
-    if (!link) return 'Bài link bắt buộc có link_url.';
-    if (mediaAssetIds.length > 0) return 'Bài link không đính kèm media.';
+    if (!link) return 'Bài liên kết bắt buộc có đường dẫn URL.';
+    if (mediaAssetIds.length > 0) return 'Bài liên kết không đính kèm media.';
   } else if (postType === 'photo') {
-    if (link) return 'Bài photo không dùng link_url riêng.';
-    if (mediaAssetIds.length !== 1) return 'Bài 1 ảnh (photo) phải chọn đúng 1 ảnh.';
+    if (link) return 'Bài 1 ảnh không dùng đường dẫn URL riêng.';
+    if (mediaAssetIds.length !== 1) return 'Bài 1 ảnh phải chọn đúng 1 ảnh.';
   } else if (postType === 'multi_photo') {
-    if (link) return 'Bài nhiều ảnh không dùng link_url riêng.';
+    if (link) return 'Bài nhiều ảnh không dùng đường dẫn URL riêng.';
     if (mediaAssetIds.length < 2 || mediaAssetIds.length > 10) {
-      return 'Bài nhiều ảnh (multi_photo) cần chọn từ 2 đến 10 ảnh.';
+      return 'Bài nhiều ảnh cần chọn từ 2 đến 10 ảnh.';
     }
   } else if (postType === 'video') {
-    if (link) return 'Bài video không dùng link_url riêng.';
+    if (link) return 'Bài video không dùng đường dẫn URL riêng.';
     if (mediaAssetIds.length !== 1) return 'Bài video phải chọn đúng 1 video.';
   }
   return null;
@@ -379,18 +379,26 @@ export function MediaPickerSection({
   );
 }
 
-export function getPagePreflightIssue(page: FbPage): string | null {
+export function getPagePreflightIssue(
+  page: FbPage,
+  quota?: QuotaToday | null
+): string | null {
   if (page.status === 'revoked' || page.token_status === 'revoked') {
-    return 'Đã bị thu hồi quyền (revoked)';
+    return 'Đã bị thu hồi quyền kết nối';
   }
   if (page.status === 'reauth_required' || page.token_status === 'reauth_required') {
-    return 'Cần xác thực lại OAuth (reauth_required)';
+    return 'Cần xác thực lại Facebook (OAuth)';
   }
   if (!page.is_auto_post_enabled || page.status === 'paused') {
-    return 'Đang tạm dừng đăng tự động';
+    return page.pause_reason
+      ? `Đang tạm dừng đăng tự động (${page.pause_reason})`
+      : 'Đang tạm dừng đăng tự động';
   }
   if (page.buc_cooldown_until && Date.parse(page.buc_cooldown_until) > Date.now()) {
-    return 'Đang trong thời gian cooldown BUC';
+    return 'Đang trong thời gian tạm giãn cách (cooldown BUC)';
+  }
+  if (quota && quota.remaining <= 0) {
+    return `Đã hết quota hôm nay (${quota.used}/${quota.max_posts_per_day})`;
   }
   return null;
 }
@@ -406,6 +414,11 @@ export function PageAndGroupSelector({
   onChangePageVariants,
   maxTargets = 50,
   showBulkSelectButtons = false,
+  quotaByPageId,
+  quotaLoading = false,
+  disableUnavailablePages = false,
+  showStatusOnlyWhenIssue = false,
+  expandedList = false,
 }: {
   pages: FbPage[];
   groups: PageGroup[];
@@ -417,8 +430,16 @@ export function PageAndGroupSelector({
   onChangePageVariants: (next: Record<string, string>) => void;
   maxTargets?: number;
   showBulkSelectButtons?: boolean;
+  quotaByPageId?: Record<string, QuotaToday>;
+  quotaLoading?: boolean;
+  disableUnavailablePages?: boolean;
+  showStatusOnlyWhenIssue?: boolean;
+  expandedList?: boolean;
 }) {
   const [pageSearch, setPageSearch] = useState('');
+  const [groupFilterId, setGroupFilterId] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'eligible' | 'issue'>('all');
+  const [groupActionNote, setGroupActionNote] = useState<string | null>(null);
   const [variantEditorPageId, setVariantEditorPageId] = useState('');
 
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
@@ -446,34 +467,105 @@ export function PageAndGroupSelector({
     return ordered;
   }, [selectedPageIds, selectedGroupIds, groupMap]);
 
+  const issueByPageId = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const p of pages) {
+      map.set(p.id, getPagePreflightIssue(p, quotaByPageId?.[p.id]));
+    }
+    return map;
+  }, [pages, quotaByPageId]);
+
   const filteredPages = useMemo(() => {
     const q = pageSearch.trim().toLowerCase();
-    if (!q) return pages;
-    return pages.filter(
-      (p) => p.page_name.toLowerCase().includes(q) || p.fb_page_id.toLowerCase().includes(q)
-    );
-  }, [pages, pageSearch]);
+    const filterGroupSet = groupFilterId
+      ? new Set(groupMap.get(groupFilterId)?.page_ids || [])
+      : null;
+
+    return pages.filter((p) => {
+      if (filterGroupSet && !filterGroupSet.has(p.id)) return false;
+      const issue = issueByPageId.get(p.id) ?? null;
+      if (statusFilter === 'eligible' && issue !== null) return false;
+      if (statusFilter === 'issue' && issue === null) return false;
+      if (!q) return true;
+      return p.page_name.toLowerCase().includes(q) || p.fb_page_id.toLowerCase().includes(q);
+    });
+  }, [pages, pageSearch, groupFilterId, groupMap, statusFilter, issueByPageId]);
+
+  function unselectSinglePageCleanly(id: string) {
+    const nextDirect = selectedPageIds.filter((x) => x !== id);
+    if (onChangeGroupIds && selectedGroupIds.length > 0) {
+      const groupsContaining = selectedGroupIds.filter((gid) =>
+        groupMap.get(gid)?.page_ids.includes(id)
+      );
+      if (groupsContaining.length > 0) {
+        const nextGroups = selectedGroupIds.filter((gid) => !groupsContaining.includes(gid));
+        const mergedRemaining = new Set(nextDirect);
+        for (const gid of groupsContaining) {
+          for (const memberPid of groupMap.get(gid)?.page_ids || []) {
+            if (memberPid !== id) mergedRemaining.add(memberPid);
+          }
+        }
+        onChangeGroupIds(nextGroups);
+        onChangePageIds(Array.from(mergedRemaining));
+        return;
+      }
+    }
+    onChangePageIds(nextDirect);
+  }
 
   function togglePage(id: string) {
-    if (selectedPageIds.includes(id)) {
-      onChangePageIds(selectedPageIds.filter((x) => x !== id));
+    setGroupActionNote(null);
+    if (resolvedUniquePageIds.includes(id)) {
+      unselectSinglePageCleanly(id);
     } else {
       onChangePageIds([...selectedPageIds, id]);
     }
   }
 
   function handleGroupAction(group: PageGroup) {
-    if (onChangeGroupIds) {
-      if (selectedGroupIds.includes(group.id)) {
-        onChangeGroupIds(selectedGroupIds.filter((x) => x !== group.id));
-      } else {
-        onChangeGroupIds([...selectedGroupIds, group.id]);
+    setGroupActionNote(null);
+    const allMembers = group.page_ids.filter((pid) => pageMap.has(pid));
+    const eligibleMembers = disableUnavailablePages
+      ? allMembers.filter((pid) => (issueByPageId.get(pid) ?? null) === null)
+      : allMembers;
+    const skippedCount = allMembers.length - eligibleMembers.length;
+
+    const isAllEligibleSelected =
+      eligibleMembers.length > 0 &&
+      eligibleMembers.every((pid) => resolvedUniquePageIds.includes(pid));
+    const isGroupMarked = selectedGroupIds.includes(group.id);
+
+    if (isGroupMarked || isAllEligibleSelected) {
+      const nextGroups = selectedGroupIds.filter((id) => id !== group.id);
+      const stillInOtherGroups = new Set<string>();
+      for (const gid of nextGroups) {
+        for (const pid of groupMap.get(gid)?.page_ids || []) {
+          stillInOtherGroups.add(pid);
+        }
       }
+      const groupSet = new Set(allMembers);
+      const nextPages = selectedPageIds.filter(
+        (pid) => !groupSet.has(pid) || stillInOtherGroups.has(pid)
+      );
+      if (onChangeGroupIds) onChangeGroupIds(nextGroups);
+      onChangePageIds(nextPages);
       return;
     }
-    // Chế độ quick-fill cho Post đơn: trộn page_ids của nhóm vào selectedPageIds
-    const merged = new Set([...selectedPageIds, ...group.page_ids]);
-    onChangePageIds(Array.from(merged));
+
+    // Tick toàn bộ Page hợp lệ trong nhóm vào selectedPageIds
+    const mergedPages = Array.from(new Set([...selectedPageIds, ...eligibleMembers]));
+    onChangePageIds(mergedPages);
+
+    if (onChangeGroupIds) {
+      // Chỉ gửi target_group_ids nếu mọi thành viên đều hợp lệ; nếu có Page bị vô hiệu hóa thì chỉ tick các Page hợp lệ
+      if (skippedCount === 0 && allMembers.length > 0) {
+        onChangeGroupIds([...selectedGroupIds, group.id]);
+      } else if (skippedCount > 0) {
+        setGroupActionNote(
+          `Đã tick ${eligibleMembers.length} Page hợp lệ từ nhóm "${group.name}" (bỏ qua ${skippedCount} Page đang tạm dừng hoặc hết quota).`
+        );
+      }
+    }
   }
 
   function setVariantText(pageId: string, text: string) {
@@ -486,16 +578,28 @@ export function PageAndGroupSelector({
     onChangePageVariants(next);
   }
 
+  const validFilteredPages = useMemo(
+    () => filteredPages.filter((p) => (issueByPageId.get(p.id) ?? null) === null),
+    [filteredPages, issueByPageId]
+  );
+
   const validPages = useMemo(
-    () => pages.filter((p) => getPagePreflightIssue(p) === null),
-    [pages]
+    () => pages.filter((p) => (issueByPageId.get(p.id) ?? null) === null),
+    [pages, issueByPageId]
   );
 
   function selectAllValidPages() {
-    onChangePageIds(validPages.slice(0, maxTargets).map((p) => p.id));
+    setGroupActionNote(null);
+    const source = groupFilterId || statusFilter !== 'all' || pageSearch.trim() ? validFilteredPages : validPages;
+    const merged = Array.from(new Set([...selectedPageIds, ...source.map((p) => p.id)])).slice(
+      0,
+      maxTargets
+    );
+    onChangePageIds(merged);
   }
 
   function clearAllSelections() {
+    setGroupActionNote(null);
     onChangePageIds([]);
     if (onChangeGroupIds) {
       onChangeGroupIds([]);
@@ -508,7 +612,7 @@ export function PageAndGroupSelector({
     <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs font-semibold text-slate-800">
-          Page đích ({resolvedUniquePageIds.length}/{maxTargets} Page duy nhất)
+          Page đích ({resolvedUniquePageIds.length}/{maxTargets} Page đã chọn)
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {showBulkSelectButtons && (
@@ -516,16 +620,16 @@ export function PageAndGroupSelector({
               <button
                 type="button"
                 onClick={selectAllValidPages}
-                disabled={validPages.length === 0}
-                className="rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                disabled={validFilteredPages.length === 0}
+                className="rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
               >
-                Chọn tất cả Page hợp lệ ({Math.min(validPages.length, maxTargets)})
+                Chọn tất cả hợp lệ ({Math.min(validFilteredPages.length, maxTargets)})
               </button>
               <button
                 type="button"
                 onClick={clearAllSelections}
-                disabled={selectedPageIds.length === 0 && selectedGroupIds.length === 0}
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                disabled={resolvedUniquePageIds.length === 0}
+                className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
               >
                 Bỏ chọn tất cả
               </button>
@@ -541,18 +645,37 @@ export function PageAndGroupSelector({
 
       {groups.length > 0 && (
         <div className="space-y-1.5">
-          <div className="text-[11px] font-medium text-slate-600">
-            {onChangeGroupIds ? 'Chọn theo Nhóm Page (gửi target_group_ids):' : 'Điền nhanh từ Nhóm Page:'}
+          <div
+            className="text-[11px] font-medium text-slate-600"
+            title={
+              onChangeGroupIds
+                ? 'Trường API: target_group_ids — Tự động mở rộng và tick các Page trong nhóm'
+                : undefined
+            }
+          >
+            {onChangeGroupIds ? 'Chọn nhanh theo Nhóm Page:' : 'Điền nhanh từ Nhóm Page:'}
           </div>
           <div className="flex flex-wrap gap-1.5">
             {groups.map((grp) => {
-              const active = onChangeGroupIds ? selectedGroupIds.includes(grp.id) : false;
+              const allGroupMembers = grp.page_ids.filter((pid) => pageMap.has(pid));
+              const eligibleMembers = disableUnavailablePages
+                ? allGroupMembers.filter((pid) => (issueByPageId.get(pid) ?? null) === null)
+                : allGroupMembers;
+              const active =
+                selectedGroupIds.includes(grp.id) ||
+                (eligibleMembers.length > 0 &&
+                  eligibleMembers.every((pid) => resolvedUniquePageIds.includes(pid)));
               return (
                 <button
                   key={grp.id}
                   type="button"
                   onClick={() => handleGroupAction(grp)}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition ${
+                  title={
+                    onChangeGroupIds
+                      ? `Nhóm "${grp.name}" (${grp.page_count} Page) — Trường API: target_group_ids`
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                     active
                       ? 'border-slate-900 bg-slate-900 text-white'
                       : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
@@ -560,67 +683,185 @@ export function PageAndGroupSelector({
                 >
                   <FolderKanban className="h-3 w-3" />
                   <span>{grp.name}</span>
-                  <span className="opacity-70">({grp.page_count})</span>
+                  <span className="opacity-75">({grp.page_count})</span>
                 </button>
+              );
+            })}
+          </div>
+          {groupActionNote && (
+            <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800">
+              {groupActionNote}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Chip các Page đã chọn */}
+      {resolvedUniquePageIds.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-slate-600">
+            Page đã chọn ({resolvedUniquePageIds.length}):
+          </div>
+          <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-slate-200 bg-white p-2">
+            {resolvedUniquePageIds.map((pid) => {
+              const p = pageMap.get(pid);
+              const issue = issueByPageId.get(pid) ?? null;
+              return (
+                <span
+                  key={pid}
+                  title={issue || p?.page_name || pid}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                    issue
+                      ? 'border-rose-300 bg-rose-50 text-rose-800'
+                      : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                  }`}
+                >
+                  <span className="max-w-[150px] truncate">{p?.page_name || pid}</span>
+                  <button
+                    type="button"
+                    onClick={() => unselectSinglePageCleanly(pid)}
+                    className="rounded-full p-0.5 hover:bg-black/10"
+                    aria-label={`Bỏ chọn ${p?.page_name || pid}`}
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </span>
               );
             })}
           </div>
         </div>
       )}
 
-      <div className="space-y-1.5">
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-slate-400" />
-          <input
-            type="text"
-            value={pageSearch}
-            onChange={(e) => setPageSearch(e.target.value)}
-            placeholder="Tìm Page theo tên hoặc Facebook Page ID..."
-            className="w-full rounded-md border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-slate-500 focus:outline-none"
-          />
+      {/* Thanh tìm kiếm & lọc nhóm / trạng thái */}
+      <div className="space-y-2">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+          <div className="relative sm:col-span-6">
+            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="text"
+              value={pageSearch}
+              onChange={(e) => setPageSearch(e.target.value)}
+              placeholder="Tìm Page theo tên hoặc ID..."
+              className="w-full rounded-md border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-slate-500 focus:outline-none"
+            />
+          </div>
+          <div className="sm:col-span-3">
+            <select
+              aria-label="Lọc theo nhóm Page"
+              value={groupFilterId}
+              onChange={(e) => setGroupFilterId(e.target.value)}
+              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">Tất cả nhóm</option>
+              {groups.map((grp) => (
+                <option key={grp.id} value={grp.id}>
+                  Nhóm: {grp.name} ({grp.page_count})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="sm:col-span-3">
+            <select
+              aria-label="Lọc theo trạng thái Page"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'eligible' | 'issue')}
+              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700"
+            >
+              <option value="all">Tất cả trạng thái</option>
+              <option value="eligible">Sẵn sàng đăng</option>
+              <option value="issue">Có vấn đề / hết quota</option>
+            </select>
+          </div>
         </div>
-        <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
-          {filteredPages.map((page) => {
-            const checked = selectedPageIds.includes(page.id);
-            const badge = getPageStatusBadge(page.status);
-            const issue = getPagePreflightIssue(page);
-            return (
-              <label
-                key={page.id}
-                title={issue || undefined}
-                className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
-                  checked ? 'border-slate-900 bg-white ring-1 ring-slate-900' : 'border-slate-200 bg-white'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => togglePage(page.id)}
-                    className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
-                  />
-                  <span className="min-w-0">
-                    <span className="block truncate font-medium text-slate-800">
-                      {page.page_name}
-                    </span>
-                    <span className="block text-[10px] text-slate-500">
-                      Quota: {page.max_posts_per_day}/ngày
-                      {issue ? ` · ${issue}` : ''}
+
+        {filteredPages.length === 0 ? (
+          <div className="rounded-md border border-dashed border-slate-300 bg-white px-3 py-4 text-center text-xs text-slate-500">
+            Không có Page nào khớp bộ lọc hiện tại.
+          </div>
+        ) : (
+          <div
+            className={`grid grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2 ${
+              expandedList ? 'max-h-80' : 'max-h-48'
+            }`}
+          >
+            {filteredPages.map((page) => {
+              const checked = resolvedUniquePageIds.includes(page.id);
+              const badge = getPageStatusBadge(page.status);
+              const quota = quotaByPageId?.[page.id] ?? null;
+              const issue = issueByPageId.get(page.id) ?? null;
+              const isDisabled = Boolean(disableUnavailablePages && issue !== null);
+              const quotaText = quota
+                ? `Quota hôm nay: ${quota.used}/${quota.max_posts_per_day}`
+                : quotaLoading
+                  ? `Quota: .../${page.max_posts_per_day}`
+                  : `Giới hạn: ${page.max_posts_per_day}/ngày`;
+
+              const issueBadgeLabel =
+                quota && quota.remaining <= 0
+                  ? 'Hết quota'
+                  : page.status !== 'active'
+                    ? badge.label
+                    : !page.is_auto_post_enabled
+                      ? 'Tạm dừng'
+                      : page.token_status !== 'valid'
+                        ? 'Lỗi token'
+                        : 'Cooldown';
+
+              return (
+                <label
+                  key={page.id}
+                  title={issue || undefined}
+                  className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition ${
+                    isDisabled
+                      ? 'cursor-not-allowed border-slate-200 bg-slate-100/80 opacity-75'
+                      : checked
+                        ? 'cursor-pointer border-slate-900 bg-white ring-1 ring-slate-900'
+                        : 'cursor-pointer border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={isDisabled}
+                      onChange={() => togglePage(page.id)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 disabled:cursor-not-allowed"
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate font-medium text-slate-800">
+                        {page.page_name}
+                      </span>
+                      <span
+                        className={`block text-[10px] ${
+                          issue ? 'font-medium text-rose-700' : 'text-slate-500'
+                        }`}
+                      >
+                        {quotaText}
+                        {issue ? ` · ${issue}` : ''}
+                      </span>
                     </span>
                   </span>
-                </span>
-                <StatusBadge label={badge.label} tone={badge.tone} />
-              </label>
-            );
-          })}
-        </div>
+                  {(!showStatusOnlyWhenIssue || issue !== null) && (
+                    <StatusBadge
+                      label={issue !== null ? issueBadgeLabel : badge.label}
+                      tone={issue !== null ? 'red' : badge.tone}
+                    />
+                  )}
+                </label>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {resolvedUniquePageIds.length > 0 && (
         <div className="space-y-2 border-t border-slate-200 pt-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-slate-700">
-              Biến thể nội dung riêng theo Page (tùy chọn, hỗ trợ {'{{ten_page}}'}, {'{{branch_name}}'}...)
+            <span
+              className="text-[11px] font-semibold text-slate-700"
+              title="Trường API: page_variants — Biến mẫu hỗ trợ {{page_name}} và các biến cấu hình của Page"
+            >
+              Biến thể nội dung riêng theo Page (tùy chọn, hỗ trợ {'{{page_name}}'}, biến của Page...)
             </span>
             <select
               value={variantEditorPageId}
@@ -679,7 +920,7 @@ export function PageAndGroupSelector({
                   onChange={(e) =>
                     onChangePageVariants({ ...pageVariants, [pid]: e.target.value })
                   }
-                  placeholder="Nội dung riêng cho Page này (bỏ trống sẽ dùng base_message)..."
+                  placeholder="Nội dung riêng cho Page này (bỏ trống sẽ dùng nội dung chung)..."
                   className="w-full rounded border border-slate-300 px-2 py-1 text-xs focus:border-slate-500 focus:outline-none"
                 />
               </div>

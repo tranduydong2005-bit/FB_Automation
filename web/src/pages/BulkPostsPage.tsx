@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ExternalLink,
   Eye,
@@ -9,6 +11,7 @@ import {
   FlaskConical,
   Globe,
   Image as ImageIcon,
+  Info,
   Layers,
   Link2,
   RefreshCw,
@@ -56,24 +59,60 @@ import type {
 type BulkModeOption = 'immediate' | 'internal' | 'fb_native' | 'draft';
 type ResultFilterTab = 'all' | 'published' | 'pending' | 'failed';
 
-const QUICK_TEMPLATE_VARS = ['{{ten_page}}', '{{page_name}}', '{{branch_name}}', '{{hotline}}'];
 const TEMPLATE_RE = /\{\{([a-zA-Z0-9_]{1,32})\}\}|\{([a-zA-Z0-9_]{1,32})\}/g;
+
+const MODE_LABELS: Record<BulkModeOption, string> = {
+  internal: 'Hẹn lịch nội bộ',
+  fb_native: 'Hẹn lịch trực tiếp trên Facebook',
+  draft: 'Lưu nháp nhiều Page',
+  immediate: 'Đăng ngay hàng loạt',
+};
+
+function buildTemplateVarsForPreview(page: FbPage | undefined): Record<string, string> {
+  if (!page) return {};
+  return {
+    ...(page.page_name ? { page_name: page.page_name } : {}),
+    ...(page.template_variables || {}),
+  };
+}
 
 function renderPreviewMessage(raw: string, page: FbPage | undefined): string {
   if (!raw) return '';
   if (!page) return raw;
-  const vars: Record<string, string> = {
-    ten_page: page.page_name,
-    page_name: page.page_name,
-    ...(page.template_variables || {}),
-  };
-  return raw.replace(TEMPLATE_RE, (full, k1, k2) => {
-    const key = k1 || k2;
-    if (key && Object.hasOwn(vars, key) && vars[key] !== undefined && vars[key] !== null) {
-      return String(vars[key]);
-    }
-    return full;
-  });
+  const vars = buildTemplateVarsForPreview(page);
+  return raw
+    .replace(TEMPLATE_RE, (full, k1, k2) => {
+      const key = k1 || k2;
+      if (key && Object.hasOwn(vars, key) && vars[key] !== undefined && vars[key] !== null) {
+        return String(vars[key]);
+      }
+      return full;
+    })
+    .trim();
+}
+
+function extractTemplateKeys(raw: string): string[] {
+  const keys = new Set<string>();
+  let m: RegExpExecArray | null;
+  const re = new RegExp(TEMPLATE_RE.source, 'g');
+  while ((m = re.exec(raw)) !== null) {
+    const key = m[1] || m[2];
+    if (key) keys.add(key);
+  }
+  return Array.from(keys);
+}
+
+function formatDurationVi(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(totalSeconds));
+  if (sec < 60) return `${sec} giây`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) {
+    return remSec > 0 ? `${mins} phút ${remSec} giây` : `${mins} phút`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours} giờ ${remMins} phút` : `${hours} giờ`;
 }
 
 function isPendingTarget(target: PostTargetDto): boolean {
@@ -129,6 +168,7 @@ export function BulkPostsPage() {
   const [reviewForcedDryRun, setReviewForcedDryRun] = useState(false);
   const [reviewConfirmText, setReviewConfirmText] = useState('');
   const [reviewCheckLoading, setReviewCheckLoading] = useState(false);
+  const [quotaLoading, setQuotaLoading] = useState(false);
   const [quotaByPageId, setQuotaByPageId] = useState<Record<string, QuotaToday>>({});
   const [recentRealPosts, setRecentRealPosts] = useState<PostDto[]>([]);
 
@@ -145,6 +185,29 @@ export function BulkPostsPage() {
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   const mediaMap = useMemo(() => new Map(mediaCatalog.map((m) => [m.id, m])), [mediaCatalog]);
 
+  const fetchQuotaForPageIds = useCallback(async (pageIds: string[]) => {
+    if (pageIds.length === 0) return;
+    setQuotaLoading(true);
+    try {
+      const quotaUpdates: Record<string, QuotaToday> = {};
+      const batchSize = 5;
+      for (let i = 0; i < pageIds.length; i += batchSize) {
+        const chunk = pageIds.slice(i, i + batchSize);
+        const results = await Promise.allSettled(chunk.map((pid) => pagesApi.getDetails(pid)));
+        results.forEach((res, idx) => {
+          if (res.status === 'fulfilled' && res.value.data.quota_today) {
+            quotaUpdates[chunk[idx]] = res.value.data.quota_today;
+          }
+        });
+      }
+      if (Object.keys(quotaUpdates).length > 0) {
+        setQuotaByPageId((prev) => ({ ...prev, ...quotaUpdates }));
+      }
+    } finally {
+      setQuotaLoading(false);
+    }
+  }, []);
+
   const loadCatalogs = useCallback(async () => {
     setCatalogLoading(true);
     try {
@@ -156,12 +219,13 @@ export function BulkPostsPage() {
       setPages(loadedPages);
       setGroups(loadedGroups);
       setMediaCatalog(loadedMedia);
+      void fetchQuotaForPageIds(loadedPages.map((p) => p.id));
     } catch (err) {
       setErrorMsg(formatApiError(err, 'Không tải được dữ liệu Page / Nhóm / Media'));
     } finally {
       setCatalogLoading(false);
     }
-  }, []);
+  }, [fetchQuotaForPageIds]);
 
   const loadRecentCampaigns = useCallback(
     async (selectNewestIfEmpty = false) => {
@@ -234,19 +298,19 @@ export function BulkPostsPage() {
     }
   }, [resolvedUniquePageIds, previewPageId]);
 
-  // Pre-flight check on selected pages
+  // Pre-flight check on selected pages (including quota_today)
   const preflightIssues = useMemo(() => {
     const issues: Array<{ page: FbPage; reason: string }> = [];
     for (const pid of resolvedUniquePageIds) {
       const page = pageMap.get(pid);
       if (!page) continue;
-      const reason = getPagePreflightIssue(page);
+      const reason = getPagePreflightIssue(page, quotaByPageId[pid]);
       if (reason) {
         issues.push({ page, reason });
       }
     }
     return issues;
-  }, [resolvedUniquePageIds, pageMap]);
+  }, [resolvedUniquePageIds, pageMap, quotaByPageId]);
 
   function handleRemoveInvalidPages() {
     const invalidIds = new Set(preflightIssues.map((i) => i.page.id));
@@ -346,20 +410,7 @@ export function BulkPostsPage() {
   async function refreshReviewChecks(targetIds: string[]) {
     setReviewCheckLoading(true);
     try {
-      const quotaUpdates: Record<string, QuotaToday> = {};
-      const batchSize = 5;
-      for (let i = 0; i < targetIds.length; i += batchSize) {
-        const chunk = targetIds.slice(i, i + batchSize);
-        const results = await Promise.allSettled(chunk.map((pid) => pagesApi.getDetails(pid)));
-        results.forEach((res, idx) => {
-          if (res.status === 'fulfilled' && res.value.data.quota_today) {
-            quotaUpdates[chunk[idx]] = res.value.data.quota_today;
-          }
-        });
-      }
-      if (Object.keys(quotaUpdates).length > 0) {
-        setQuotaByPageId((prev) => ({ ...prev, ...quotaUpdates }));
-      }
+      await fetchQuotaForPageIds(targetIds);
 
       if (dedupWindowHours > 0) {
         const postsRes = await postsApi.list({ limit: 50, include_dry_run: false });
@@ -715,14 +766,80 @@ export function BulkPostsPage() {
       ? `Cần nhập chính xác "${expectedLiveConfirmPhrase}" để mở khóa nút xuất bản LIVE.`
       : null;
 
-  // Live preview computed values
+  // Live preview computed values (thống nhất biến mẫu theo backend buildTemplateVarsForPage)
   const previewPage = previewPageId ? pageMap.get(previewPageId) : undefined;
+  const previewPageIndex = previewPageId ? resolvedUniquePageIds.indexOf(previewPageId) : -1;
   const rawPreviewText =
     (previewPage && pageVariants[previewPage.id]?.trim()) || baseMessage.trim();
   const renderedPreviewText = renderPreviewMessage(rawPreviewText, previewPage);
   const selectedMediaItems = mediaAssetIds
     .map((id) => mediaMap.get(id))
     .filter((item): item is MediaAsset => Boolean(item));
+
+  // Tập biến mẫu khả dụng từ backend: page_name (mặc định) + các key template_variables của Page
+  const availableTemplateVars = useMemo(() => {
+    const keys = new Set<string>(['page_name']);
+    const sourcePages =
+      resolvedUniquePageIds.length > 0
+        ? resolvedUniquePageIds
+            .map((id) => pageMap.get(id))
+            .filter((p): p is FbPage => Boolean(p))
+        : pages;
+    for (const p of sourcePages) {
+      for (const k of Object.keys(p.template_variables || {})) {
+        if (k !== 'page_name') keys.add(k);
+      }
+    }
+    return Array.from(keys);
+  }, [resolvedUniquePageIds, pageMap, pages]);
+
+  const previewVarsMap = useMemo(() => buildTemplateVarsForPreview(previewPage), [previewPage]);
+
+  const missingPreviewVarKeys = useMemo(() => {
+    if (!previewPage || !rawPreviewText) return [];
+    const used = extractTemplateKeys(rawPreviewText);
+    return used.filter((k) => !Object.hasOwn(previewVarsMap, k));
+  }, [previewPage, rawPreviewText, previewVarsMap]);
+
+  // P1 (6): Ước tính thời gian hoàn tất & cảnh báo spam khi giãn cách quá nhỏ
+  const completionEstimate = useMemo(() => {
+    if (mode === 'draft' || resolvedUniquePageIds.length === 0) return null;
+    const anchorMs =
+      mode === 'immediate'
+        ? Date.now()
+        : Date.parse(vnDatetimeLocalToIsoOffset(scheduledLocalAt));
+    if (Number.isNaN(anchorMs)) return null;
+
+    const minSpanSec = Math.max(0, resolvedUniquePageIds.length - 1) * Math.max(0, staggerDelaySec);
+    const maxSpanSec = minSpanSec + Math.max(0, jitterMaxSec);
+    const startIso = new Date(anchorMs).toISOString();
+    const minEndIso = new Date(anchorMs + minSpanSec * 1000).toISOString();
+    const maxEndIso = new Date(anchorMs + maxSpanSec * 1000).toISOString();
+    return {
+      minSpanSec,
+      maxSpanSec,
+      startIso,
+      minEndIso,
+      maxEndIso,
+    };
+  }, [mode, resolvedUniquePageIds.length, scheduledLocalAt, staggerDelaySec, jitterMaxSec]);
+
+  const spamRiskWarning = useMemo(() => {
+    if (mode === 'draft' || resolvedUniquePageIds.length <= 1) return null;
+    if (staggerDelaySec < 10) {
+      return {
+        level: 'high' as const,
+        message: `Cảnh báo rủi ro spam cao: Độ giãn cách (${staggerDelaySec} giây) quá nhỏ cho ${resolvedUniquePageIds.length} Page liên tiếp. Đăng dồn dập dễ bị Facebook giới hạn tốc độ hoặc đánh dấu spam; nên đặt tối thiểu 30 giây.`,
+      };
+    }
+    if (staggerDelaySec < 30) {
+      return {
+        level: 'medium' as const,
+        message: `Lưu ý chống spam: Độ giãn cách ${staggerDelaySec} giây khá ngắn cho ${resolvedUniquePageIds.length} Page. Khuyến nghị đặt từ 30 giây trở lên (kèm dao động ngẫu nhiên).`,
+      };
+    }
+    return null;
+  }, [mode, resolvedUniquePageIds.length, staggerDelaySec]);
 
   // Active campaign stats & filtered targets
   const campaignStats = useMemo(() => {
@@ -824,54 +941,102 @@ export function BulkPostsPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block font-medium text-slate-700">Loại bài</label>
+                <label
+                  htmlFor="bulk-post-type"
+                  className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: post_type"
+                >
+                  <span>Loại bài</span>
+                  <Info className="h-3 w-3 text-slate-400" />
+                </label>
                 <select
+                  id="bulk-post-type"
                   value={postType}
                   onChange={(e) => handleChangePostType(e.target.value as PostType)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
                 >
-                  <option value="text">Văn bản (text)</option>
-                  <option value="link">Liên kết (link)</option>
-                  <option value="photo">1 Ảnh (photo)</option>
-                  <option value="multi_photo">Nhiều ảnh (multi_photo)</option>
-                  <option value="video">Video (video)</option>
+                  <option value="text">Văn bản</option>
+                  <option value="link">Liên kết</option>
+                  <option value="photo">1 Ảnh</option>
+                  <option value="multi_photo">Nhiều ảnh</option>
+                  <option value="video">Video</option>
                 </select>
               </div>
             </div>
 
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="font-medium text-slate-700">
-                  Nội dung chung (base_message)
+                <label
+                  htmlFor="bulk-base-message"
+                  className="inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: base_message — Nội dung gốc dùng chung cho các Page không có biến thể riêng"
+                >
+                  <span>Nội dung bài viết</span>
+                  <Info className="h-3 w-3 text-slate-400" />
                 </label>
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[11px] text-slate-500">Chèn nhanh:</span>
-                  {QUICK_TEMPLATE_VARS.map((token) => (
-                    <button
-                      key={token}
-                      type="button"
-                      onClick={() => insertTemplateVariable(token)}
-                      className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 hover:bg-indigo-100"
-                    >
-                      +{token}
-                    </button>
-                  ))}
+                  <span
+                    className="text-[11px] text-slate-500"
+                    title="Chèn nhanh biến mẫu chuẩn backend (page_name và template_variables của từng Page)"
+                  >
+                    Chèn biến:
+                  </span>
+                  {availableTemplateVars.map((varKey) => {
+                    const token = `{{${varKey}}}`;
+                    const previewVal = previewPage ? previewVarsMap[varKey] : undefined;
+                    return (
+                      <button
+                        key={varKey}
+                        type="button"
+                        onClick={() => insertTemplateVariable(token)}
+                        title={
+                          varKey === 'page_name'
+                            ? `Tên hiển thị của Page${previewVal ? ` (VD: ${previewVal})` : ''}`
+                            : `Biến cấu hình "${varKey}"${previewVal ? ` (trên Page xem trước: ${previewVal})` : ''}`
+                        }
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[11px] transition ${
+                          varKey === 'page_name'
+                            ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-800 hover:bg-indigo-100'
+                            : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        +{token}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
               <textarea
+                id="bulk-base-message"
                 ref={textareaRef}
                 rows={4}
                 value={baseMessage}
                 onChange={(e) => setBaseMessage(e.target.value)}
-                placeholder="Hỗ trợ biến mẫu {{ten_page}}, {{branch_name}}, {{hotline}}..."
+                placeholder="Nhập nội dung bài viết... Có thể chèn {{page_name}} hoặc các biến cấu hình của Page."
                 className="w-full rounded-lg border border-slate-300 px-3 py-2"
               />
+              {missingPreviewVarKeys.length > 0 && previewPage && (
+                <p className="text-[11px] text-amber-700">
+                  Lưu ý: Biến{' '}
+                  {missingPreviewVarKeys.map((k) => `{{${k}}}`).join(', ')} chưa được cấu hình
+                  trong phần Biến mẫu của Page &quot;{previewPage.page_name}&quot; (khi đăng sẽ giữ
+                  nguyên ký tự gốc).
+                </p>
+              )}
             </div>
 
             {postType === 'link' && (
               <div>
-                <label className="mb-1 block font-medium text-slate-700">Link URL</label>
+                <label
+                  htmlFor="bulk-link-url"
+                  className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: link_url"
+                >
+                  <span>Đường dẫn liên kết</span>
+                  <Info className="h-3 w-3 text-slate-400" />
+                </label>
                 <input
+                  id="bulk-link-url"
                   type="url"
                   required
                   value={linkUrl}
@@ -917,6 +1082,11 @@ export function BulkPostsPage() {
               onChangePageVariants={setPageVariants}
               maxTargets={50}
               showBulkSelectButtons
+              quotaByPageId={quotaByPageId}
+              quotaLoading={quotaLoading}
+              disableUnavailablePages
+              showStatusOnlyWhenIssue
+              expandedList
             />
           </section>
 
@@ -938,16 +1108,24 @@ export function BulkPostsPage() {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block font-medium text-slate-700">Chế độ</label>
+                <label
+                  htmlFor="bulk-schedule-mode"
+                  className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: schedule_mode (internal | fb_native | immediate | draft)"
+                >
+                  <span>Hình thức xuất bản</span>
+                  <Info className="h-3 w-3 text-slate-400" />
+                </label>
                 <select
+                  id="bulk-schedule-mode"
                   value={mode}
                   onChange={(e) => setMode(e.target.value as BulkModeOption)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
                 >
-                  <option value="internal">Hẹn lịch nội bộ (internal)</option>
-                  <option value="fb_native">Hẹn lịch Meta native (fb_native)</option>
-                  <option value="draft">Lưu nháp nhiều Page (draft)</option>
-                  <option value="immediate">Đăng ngay hàng loạt (immediate)</option>
+                  <option value="internal">Hẹn lịch nội bộ</option>
+                  <option value="fb_native">Hẹn lịch trực tiếp trên Facebook</option>
+                  <option value="draft">Lưu nháp nhiều Page</option>
+                  <option value="immediate">Đăng ngay hàng loạt</option>
                 </select>
                 {mode === 'immediate' && (
                   <p className="mt-1 text-[11px] font-medium text-amber-700">
@@ -958,10 +1136,16 @@ export function BulkPostsPage() {
 
               {(mode === 'internal' || mode === 'fb_native') && (
                 <div>
-                  <label className="mb-1 block font-medium text-slate-700">
-                    Mốc bắt đầu (Asia/Ho_Chi_Minh)
+                  <label
+                    htmlFor="bulk-scheduled-at"
+                    className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                    title="Trường API: scheduled_at (múi giờ Asia/Ho_Chi_Minh)"
+                  >
+                    <span>Thời điểm bắt đầu (giờ Việt Nam)</span>
+                    <Info className="h-3 w-3 text-slate-400" />
                   </label>
                   <input
+                    id="bulk-scheduled-at"
                     type="datetime-local"
                     required
                     value={scheduledLocalAt}
@@ -972,10 +1156,16 @@ export function BulkPostsPage() {
               )}
 
               <div>
-                <label className="mb-1 block font-medium text-slate-700">
-                  Giãn cách (stagger_delay_sec)
+                <label
+                  htmlFor="bulk-stagger-delay"
+                  className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: stagger_delay_sec (0..3600 giây) — Khoảng cách tối thiểu giữa các Page"
+                >
+                  <span>Độ giãn cách giữa các Page (giây)</span>
+                  <Info className="h-3 w-3 text-slate-400" />
                 </label>
                 <input
+                  id="bulk-stagger-delay"
                   type="number"
                   min={0}
                   max={3600}
@@ -986,10 +1176,16 @@ export function BulkPostsPage() {
               </div>
 
               <div>
-                <label className="mb-1 block font-medium text-slate-700">
-                  Jitter ngẫu nhiên (0..600s)
+                <label
+                  htmlFor="bulk-jitter-max"
+                  className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: jitter_max_sec (0..600 giây) — Cộng thêm ngẫu nhiên để tự nhiên hơn"
+                >
+                  <span>Dao động ngẫu nhiên thêm (0..600 giây)</span>
+                  <Info className="h-3 w-3 text-slate-400" />
                 </label>
                 <input
+                  id="bulk-jitter-max"
                   type="number"
                   min={0}
                   max={600}
@@ -1000,10 +1196,16 @@ export function BulkPostsPage() {
               </div>
 
               <div>
-                <label className="mb-1 block font-medium text-slate-700">
-                  Chống trùng nội dung (giờ)
+                <label
+                  htmlFor="bulk-dedup-window"
+                  className="mb-1 inline-flex items-center gap-1 font-medium text-slate-700"
+                  title="Trường API: dedup_window_hours (0..720 giờ) — Thời gian chặn đăng trùng trên cùng Page"
+                >
+                  <span>Cửa sổ chống trùng nội dung (giờ)</span>
+                  <Info className="h-3 w-3 text-slate-400" />
                 </label>
                 <input
+                  id="bulk-dedup-window"
                   type="number"
                   min={0}
                   max={720}
@@ -1013,6 +1215,52 @@ export function BulkPostsPage() {
                 />
               </div>
             </div>
+
+            {completionEstimate && (
+              <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-700">
+                <Clock className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" />
+                <div className="space-y-0.5">
+                  <div>
+                    <strong>Ước tính thời gian hoàn tất:</strong>{' '}
+                    {targetCount <= 1 ? (
+                      <>
+                        tại mốc <strong>{formatDateTime(completionEstimate.startIso)}</strong>
+                        {jitterMaxSec > 0 ? ` (+ tối đa ${formatDurationVi(jitterMaxSec)})` : ''}
+                      </>
+                    ) : (
+                      <>
+                        tổng thời gian rải bài khoảng{' '}
+                        <strong>
+                          {formatDurationVi(completionEstimate.minSpanSec)}
+                          {jitterMaxSec > 0
+                            ? ` – ${formatDurationVi(completionEstimate.maxSpanSec)}`
+                            : ''}
+                        </strong>{' '}
+                        (hoàn tất dự kiến khoảng{' '}
+                        <strong>{formatDateTime(completionEstimate.maxEndIso)}</strong>)
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {spamRiskWarning && (
+              <div
+                className={`flex items-start gap-2 rounded-lg border px-3 py-2.5 ${
+                  spamRiskWarning.level === 'high'
+                    ? 'border-rose-300 bg-rose-50 text-rose-900'
+                    : 'border-amber-300 bg-amber-50 text-amber-900'
+                }`}
+              >
+                <AlertTriangle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    spamRiskWarning.level === 'high' ? 'text-rose-600' : 'text-amber-600'
+                  }`}
+                />
+                <span>{spamRiskWarning.message}</span>
+              </div>
+            )}
 
             <div className="space-y-2.5 border-t border-slate-200 pt-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1071,22 +1319,53 @@ export function BulkPostsPage() {
                 <Eye className="h-4 w-4 text-indigo-600" />
                 Xem trước thẻ Facebook
               </div>
-              <select
-                value={previewPageId}
-                onChange={(e) => setPreviewPageId(e.target.value)}
-                disabled={resolvedUniquePageIds.length === 0}
-                className="max-w-[200px] rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50"
-              >
-                {resolvedUniquePageIds.length === 0 ? (
-                  <option value="">Chưa chọn Page nào</option>
-                ) : (
-                  resolvedUniquePageIds.map((pid) => (
-                    <option key={pid} value={pid}>
-                      {pageMap.get(pid)?.page_name || pid}
-                    </option>
-                  ))
+              <div className="flex items-center gap-1">
+                {resolvedUniquePageIds.length > 1 && (
+                  <button
+                    type="button"
+                    aria-label="Xem trước Page trước"
+                    onClick={() => {
+                      const nextIdx =
+                        (previewPageIndex - 1 + resolvedUniquePageIds.length) %
+                        resolvedUniquePageIds.length;
+                      setPreviewPageId(resolvedUniquePageIds[nextIdx]);
+                    }}
+                    className="rounded border border-slate-300 bg-white p-1 text-slate-600 hover:bg-slate-50"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
                 )}
-              </select>
+                <select
+                  aria-label="Chọn Page xem trước"
+                  value={previewPageId}
+                  onChange={(e) => setPreviewPageId(e.target.value)}
+                  disabled={resolvedUniquePageIds.length === 0}
+                  className="max-w-[180px] rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50"
+                >
+                  {resolvedUniquePageIds.length === 0 ? (
+                    <option value="">Chưa chọn Page nào</option>
+                  ) : (
+                    resolvedUniquePageIds.map((pid) => (
+                      <option key={pid} value={pid}>
+                        {pageMap.get(pid)?.page_name || pid}
+                      </option>
+                    ))
+                  )}
+                </select>
+                {resolvedUniquePageIds.length > 1 && (
+                  <button
+                    type="button"
+                    aria-label="Xem trước Page tiếp theo"
+                    onClick={() => {
+                      const nextIdx = (previewPageIndex + 1) % resolvedUniquePageIds.length;
+                      setPreviewPageId(resolvedUniquePageIds[nextIdx]);
+                    }}
+                    className="rounded border border-slate-300 bg-white p-1 text-slate-600 hover:bg-slate-50"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Khung thẻ Facebook */}
@@ -1101,13 +1380,7 @@ export function BulkPostsPage() {
                   </div>
                   <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
                     <Globe className="h-3 w-3" />
-                    <span>
-                      {mode === 'immediate'
-                        ? 'Đăng ngay'
-                        : mode === 'draft'
-                          ? 'Bản nháp'
-                          : `Hẹn lịch (${mode})`}
-                    </span>
+                    <span>{MODE_LABELS[mode]}</span>
                     <span>•</span>
                     <span>{getPostTypeLabel(postType)}</span>
                   </div>
@@ -1264,14 +1537,15 @@ export function BulkPostsPage() {
                   )}
                 </div>
                 <p className="text-xs text-slate-600">
-                  Tổng: <strong>{targetCount} Page</strong> · Chế độ: <strong>{mode}</strong>
+                  Tổng: <strong>{targetCount} Page</strong> · Hình thức:{' '}
+                  <strong title={`Trường API: schedule_mode=${mode}`}>{MODE_LABELS[mode]}</strong>
                   {(mode === 'internal' || mode === 'fb_native') && (
                     <>
                       {' '}
                       · Bắt đầu: <strong>{scheduledLocalAt.replace('T', ' ')}</strong> (UTC+7)
                     </>
                   )}{' '}
-                  · Giãn cách {staggerDelaySec}s + Jitter 0..{jitterMaxSec}s · Chống trùng{' '}
+                  · Giãn cách {staggerDelaySec}s + Dao động 0..{jitterMaxSec}s · Chống trùng{' '}
                   {dedupWindowHours}h
                 </p>
               </div>
@@ -1351,7 +1625,7 @@ export function BulkPostsPage() {
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                   <div>
                     <div className="font-semibold">
-                      Lưu ý trạng thái Page: {preflightIssues.length} Page đang có vấn đề (revoked / reauth / tạm dừng / cooldown BUC).
+                      Lưu ý trạng thái Page: {preflightIssues.length} Page đang có vấn đề (bị thu hồi / cần kết nối lại / tạm dừng / đang giãn cách).
                     </div>
                   </div>
                 </div>

@@ -7,7 +7,7 @@ Hệ thống quản lý nhiều Facebook Page của một tài khoản chính v�
 - Stack: Node.js v26 + Express, PostgreSQL, pg-boss@12.38.2 (không dùng Redis), pg@8.23.1.
 - Loại app Meta: Facebook Login for Business (dùng FB_LOGIN_CONFIG_ID), chế độ Development.
 - Quyền trong cấu hình: pages_show_list, pages_manage_posts, pages_read_engagement, pages_manage_metadata, business_management. Cân nhắc sau: publish_video, read_insights, pages_read_user_engagement.
-- Upload media: file local (multer) trước, URL sau. Video dùng Resumable Upload, host graph.facebook.com.
+- Upload media: file local (multer) trước, URL sau. Video dùng Resumable Upload trên host graph-video.facebook.com (kiểm tra trạng thái video qua graph.facebook.com).
 - DRY_RUN=true là mặc định; chỉ server mới được bật đăng thật.
 - Dedup và quota luôn kèm is_dry_run = FALSE.
 - Quy tắc xóa: chỉ xóa cứng nháp/bài hủy chưa đăng; còn lại đánh dấu trạng thái.

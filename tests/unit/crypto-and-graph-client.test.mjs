@@ -369,4 +369,155 @@ describe('Unit Test: AES-256-GCM Key Rotation & Safe Graph API Client', () => {
     assert.equal(reqUrl.searchParams.get('fields'), 'permalink_url');
     assert.equal(calls[0].headers.Authorization, `Bearer ${pageToken}`);
   });
+
+  it('7. publishVideoResumable dùng host graph-video.facebook.com, poll getVideoStatus và trả permalink_url', async () => {
+    const config = makeUnitConfig();
+    const calls = [];
+    const pageToken = 'EAAG_page_token_mock_xyz';
+    let statusCalls = 0;
+
+    const client = createGraphClient({
+      config,
+      videoStatusPollIntervalMs: 1,
+      fetchImpl: async (url, init) => {
+        const u = new URL(String(url));
+        const method = (init.method || 'GET').toUpperCase();
+        calls.push({ url: u.toString(), origin: u.origin, pathname: u.pathname, method });
+
+        if (method === 'POST' && u.pathname.endsWith('/111/videos')) {
+          const phase =
+            init.body instanceof FormData
+              ? init.body.get('upload_phase')
+              : new URLSearchParams(String(init.body || '')).get('upload_phase');
+          if (phase === 'start') {
+            return new Response(
+              JSON.stringify({
+                upload_session_id: 'sess_v_1',
+                video_id: '77665544',
+                start_offset: '0',
+                end_offset: '8',
+              }),
+              { status: 200 }
+            );
+          }
+          if (phase === 'transfer') {
+            return new Response(JSON.stringify({ start_offset: '8', end_offset: '8' }), {
+              status: 200,
+            });
+          }
+          if (phase === 'finish') {
+            return new Response(JSON.stringify({ success: true }), { status: 200 });
+          }
+        }
+
+        if (method === 'GET' && u.pathname.endsWith('/77665544')) {
+          statusCalls += 1;
+          assert.equal(u.origin, 'https://graph.facebook.com');
+          assert.equal(u.searchParams.get('fields'), 'id,status,permalink_url,published');
+          if (statusCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                id: '77665544',
+                status: { video_status: 'processing' },
+                published: false,
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              id: '77665544',
+              status: { video_status: 'ready', publishing_phase: { status: 'complete' } },
+              permalink_url: '/111/videos/77665544/',
+              published: true,
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 404 });
+      },
+    });
+
+    const res = await client.publishVideoResumable({
+      fbPageId: '111',
+      pageAccessToken: pageToken,
+      videoBuffer: Buffer.from('01234567'),
+      title: 'Demo Video',
+      published: true,
+    });
+
+    assert.equal(res.id, '77665544');
+    assert.equal(res.permalink_url, 'https://www.facebook.com/111/videos/77665544/');
+    assert.equal(statusCalls, 2);
+    const uploadCalls = calls.filter((c) => c.method === 'POST');
+    assert.equal(uploadCalls.length, 3);
+    for (const c of uploadCalls) {
+      assert.equal(c.origin, 'https://graph-video.facebook.com');
+      assert.equal(c.pathname, '/v22.0/111/videos');
+    }
+  });
+
+  it('8. publishVideoResumable ném GraphApiError khi Meta báo video_status=error hoặc publishing_phase=error', async () => {
+    const config = makeUnitConfig();
+    const pageToken = 'EAAG_page_token_mock_xyz';
+
+    const makeClient = (statusPayload) =>
+      createGraphClient({
+        config,
+        videoStatusPollIntervalMs: 1,
+        fetchImpl: async (url, init) => {
+          const u = new URL(String(url));
+          const method = (init.method || 'GET').toUpperCase();
+          if (method === 'POST' && u.pathname.endsWith('/111/videos')) {
+            const fileUrl =
+              init.body instanceof FormData
+                ? null
+                : new URLSearchParams(String(init.body || '')).get('file_url');
+            if (fileUrl) {
+              assert.equal(u.origin, 'https://graph-video.facebook.com');
+              return new Response(JSON.stringify({ id: '88776655' }), { status: 200 });
+            }
+          }
+          if (method === 'GET' && u.pathname.endsWith('/88776655')) {
+            assert.equal(u.origin, 'https://graph.facebook.com');
+            return new Response(JSON.stringify({ id: '88776655', status: statusPayload }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 404 });
+        },
+      });
+
+    await assert.rejects(
+      () =>
+        makeClient({
+          video_status: 'error',
+          processing_phase: { status: 'error', errors: [{ message: 'Invalid codec' }] },
+        }).publishVideoResumable({
+          fbPageId: '111',
+          pageAccessToken: pageToken,
+          videoUrl: 'https://cdn.example.com/bad.mp4',
+          published: true,
+        }),
+      (err) => err instanceof GraphApiError && err.code === 'FB_VIDEO_PROCESSING_ERROR' && err.message.includes('Invalid codec')
+    );
+
+    await assert.rejects(
+      () =>
+        makeClient({
+          video_status: 'ready',
+          publishing_phase: { status: 'error', errors: [{ message: 'Publish policy blocked' }] },
+        }).publishVideoResumable({
+          fbPageId: '111',
+          pageAccessToken: pageToken,
+          videoUrl: 'https://cdn.example.com/blocked.mp4',
+          published: true,
+        }),
+      (err) =>
+        err instanceof GraphApiError &&
+        err.code === 'FB_VIDEO_PROCESSING_ERROR' &&
+        err.message.includes('Publish policy blocked')
+    );
+  });
 });

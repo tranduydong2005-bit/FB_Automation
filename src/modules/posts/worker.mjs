@@ -1145,7 +1145,13 @@ export async function processPostPublishPageJob({
     }
 
     let fbPermalinkUrl = null;
-    if (typeof graphClient.getNodePermalink === 'function') {
+    if (typeof fbRes?.permalink_url === 'string' && fbRes.permalink_url.trim()) {
+      const rawPermalink = fbRes.permalink_url.trim();
+      fbPermalinkUrl = rawPermalink.startsWith('/')
+        ? `https://www.facebook.com${rawPermalink}`
+        : rawPermalink;
+    }
+    if (!fbPermalinkUrl && typeof graphClient.getNodePermalink === 'function') {
       try {
         fbPermalinkUrl = await graphClient.getNodePermalink({
           nodeId: fbPostId,

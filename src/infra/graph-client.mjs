@@ -131,7 +131,9 @@ export function createGraphClient({
   config,
   fetchImpl = globalThis.fetch,
   graphBaseOrigin = 'https://graph.facebook.com',
+  graphVideoBaseOrigin = 'https://graph-video.facebook.com',
   timeoutMs = 15_000,
+  videoStatusPollIntervalMs = 1_500,
 }) {
   if (typeof fetchImpl !== 'function') {
     throw new Error('fetchImpl là bắt buộc để khởi tạo Graph API Client');
@@ -139,7 +141,38 @@ export function createGraphClient({
 
   const version = config.GRAPH_API_VERSION;
   const baseOrigin = new URL(graphBaseOrigin).origin;
+  const videoBaseOrigin = new URL(graphVideoBaseOrigin).origin;
   const versionPrefix = `${baseOrigin}/${version}`;
+  const videoVersionPrefix = `${videoBaseOrigin}/${version}`;
+
+  function normalizePermalinkUrl(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('/')) {
+      return `https://www.facebook.com${trimmed}`;
+    }
+    return trimmed;
+  }
+
+  async function waitShortDelay(ms, signal) {
+    const delayMs = Math.max(0, Number(ms) || 0);
+    if (delayMs === 0 || signal?.aborted) return;
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, delayMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      function onAbort() {
+        clearTimeout(timer);
+        resolve();
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
 
   async function requestJson({
     method,
@@ -496,9 +529,84 @@ export function createGraphClient({
   }
 
   /**
-   * Đăng video qua Resumable Upload 3 pha (`start` -> `transfer` -> `finish`) hoặc `file_url`.
-   * Cần đối chiếu tài liệu Meta về endpoint (`graph.facebook.com` vs `graph-video.facebook.com`),
-   * tham số `upload_phase` và giới hạn chunk/dung lượng video.
+   * Kiểm tra trạng thái xử lý & xuất bản của video (`GET /{video-id}?fields=id,status,permalink_url,published`).
+   * Dùng host `https://graph.facebook.com/{version}` (metadata endpoint).
+   */
+  async function getVideoStatus({ videoId, pageAccessToken, signal = undefined }) {
+    const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
+    const url = new URL(`${versionPrefix}/${encodeURIComponent(String(videoId))}`);
+    url.searchParams.set('fields', 'id,status,permalink_url,published');
+    url.searchParams.set('appsecret_proof', proof);
+
+    const payload = await requestJson({
+      method: 'GET',
+      url: url.toString(),
+      headers: {
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      logLabel: 'GET /{video-id}?fields=id,status,permalink_url,published',
+      signal,
+    });
+
+    return {
+      ...payload,
+      id: payload?.id ? String(payload.id) : String(videoId),
+      status: payload?.status ?? null,
+      permalink_url: normalizePermalinkUrl(payload?.permalink_url),
+      published: payload?.published ?? null,
+    };
+  }
+
+  /**
+   * Poll best-effort trạng thái video sau pha finish (khi `published === true`).
+   * Nếu Meta báo `video_status === 'error'` hoặc `publishing_phase.status === 'error'`,
+   * ném GraphApiError rõ ràng để Worker không đánh dấu `published` ảo.
+   */
+  async function verifyPublishedVideoStatus({ videoId, pageAccessToken, signal }) {
+    const maxAttempts = 3;
+    let lastStatusRes = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      let statusRes;
+      try {
+        statusRes = await getVideoStatus({ videoId, pageAccessToken, signal });
+      } catch {
+        // Best-effort: nếu endpoint status chưa sẵn sàng hoặc mock không hỗ trợ thì không làm fail upload
+        break;
+      }
+
+      lastStatusRes = statusRes;
+      const videoStatus = statusRes?.status?.video_status;
+      const publishingPhaseStatus = statusRes?.status?.publishing_phase?.status;
+
+      if (videoStatus === 'error' || publishingPhaseStatus === 'error') {
+        const detailMsg =
+          statusRes?.status?.publishing_phase?.errors?.[0]?.message ||
+          statusRes?.status?.processing_phase?.errors?.[0]?.message ||
+          `video_status=${videoStatus ?? 'unknown'}, publishing_phase=${publishingPhaseStatus ?? 'unknown'}`;
+        throw new GraphApiError({
+          statusCode: 502,
+          code: 'FB_VIDEO_PROCESSING_ERROR',
+          message: `Meta Graph API báo lỗi xử lý/đăng video (${videoId}): ${detailMsg}`,
+          isTransient: false,
+          isAmbiguousAfterSend: false,
+        });
+      }
+
+      if (videoStatus !== 'processing' || attempt === maxAttempts || signal?.aborted) {
+        break;
+      }
+
+      await waitShortDelay(videoStatusPollIntervalMs, signal);
+    }
+
+    return lastStatusRes;
+  }
+
+  /**
+   * Đăng video qua Resumable Upload 3 pha (`start` -> `transfer` -> `finish`) hoặc `file_url`
+   * trên host `https://graph-video.facebook.com/{version}/{page-id}/videos`.
+   * Cần đối chiếu tài liệu Meta về tham số `upload_phase` và giới hạn chunk/dung lượng video.
    */
   async function publishVideoResumable({
     fbPageId,
@@ -516,7 +624,7 @@ export function createGraphClient({
     signal = undefined,
   }) {
     const proof = computeAppSecretProof(pageAccessToken, config.FB_APP_SECRET);
-    const endpoint = `${versionPrefix}/${encodeURIComponent(String(fbPageId))}/videos`;
+    const endpoint = `${videoVersionPrefix}/${encodeURIComponent(String(fbPageId))}/videos`;
 
     if (videoUrl && !videoPath && !videoBuffer) {
       const form = new URLSearchParams({
@@ -529,7 +637,7 @@ export function createGraphClient({
       if (!published && scheduledPublishTime !== undefined && scheduledPublishTime !== null) {
         form.set('scheduled_publish_time', String(scheduledPublishTime));
       }
-      return requestJson({
+      const fileUrlRes = await requestJson({
         method: 'POST',
         url: endpoint,
         headers: {
@@ -540,6 +648,22 @@ export function createGraphClient({
         logLabel: 'POST /{page-id}/videos (file_url)',
         signal,
       });
+      const resolvedVideoId = fileUrlRes?.id || fileUrlRes?.video_id || null;
+      let statusRes = null;
+      if (published && resolvedVideoId) {
+        statusRes = await verifyPublishedVideoStatus({
+          videoId: String(resolvedVideoId),
+          pageAccessToken,
+          signal,
+        });
+      }
+      const resolvedPermalink =
+        statusRes?.permalink_url || normalizePermalinkUrl(fileUrlRes?.permalink_url) || null;
+      return {
+        ...fileUrlRes,
+        ...(resolvedVideoId ? { id: String(resolvedVideoId) } : {}),
+        ...(resolvedPermalink ? { permalink_url: resolvedPermalink } : {}),
+      };
     }
 
     if (!videoPath && !videoBuffer) {
@@ -680,9 +804,24 @@ export function createGraphClient({
       signal,
     });
 
+    const videoId = String(
+      finishRes?.video_id || startRes?.video_id || finishRes?.id || uploadSessionId
+    );
+    let statusRes = null;
+    if (published && videoId) {
+      statusRes = await verifyPublishedVideoStatus({
+        videoId,
+        pageAccessToken,
+        signal,
+      });
+    }
+    const resolvedPermalink =
+      statusRes?.permalink_url || normalizePermalinkUrl(finishRes?.permalink_url) || null;
+
     return {
       ...finishRes,
-      id: finishRes?.video_id || startRes?.video_id || finishRes?.id || String(uploadSessionId),
+      id: videoId,
+      ...(resolvedPermalink ? { permalink_url: resolvedPermalink } : {}),
     };
   }
 
@@ -927,14 +1066,7 @@ export function createGraphClient({
       signal,
     });
 
-    if (typeof payload?.permalink_url === 'string' && payload.permalink_url.trim()) {
-      const raw = payload.permalink_url.trim();
-      if (raw.startsWith('/')) {
-        return `https://www.facebook.com${raw}`;
-      }
-      return raw;
-    }
-    return null;
+    return normalizePermalinkUrl(payload?.permalink_url);
   }
 
   /**
@@ -967,6 +1099,7 @@ export function createGraphClient({
     publishPhotoPost,
     uploadUnpublishedPhoto,
     publishVideoResumable,
+    getVideoStatus,
     deleteNode,
     listPublishedPosts,
     listScheduledPosts,

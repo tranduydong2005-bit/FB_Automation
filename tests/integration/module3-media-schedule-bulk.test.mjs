@@ -153,8 +153,11 @@ describe('Integration Test (fb_automation_test): Module 3 Media, Schedule, Recur
       }
     }
 
-    // 2. Mock Meta Graph API (`https://graph.facebook.com/...`)
-    if (u.origin === 'https://graph.facebook.com') {
+    // 2. Mock Meta Graph API (`https://graph.facebook.com/...` & `https://graph-video.facebook.com/...`)
+    if (
+      u.origin === 'https://graph.facebook.com' ||
+      u.origin === 'https://graph-video.facebook.com'
+    ) {
       const method = (init.method || 'GET').toUpperCase();
       if (method === 'POST' && u.pathname.endsWith('/photos')) {
         const isUnpublished =

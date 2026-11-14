@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   Activity,
@@ -117,6 +117,8 @@ export function PageDetailPage() {
     FacebookPagePostDto[] | null
   >(null);
   const { deletedFbPostIdsByPage, startBulkDeleteFbPosts } = useBackgroundTasks();
+  const deletedFbPostIdsByPageRef = useRef(deletedFbPostIdsByPage);
+  deletedFbPostIdsByPageRef.current = deletedFbPostIdsByPage;
 
   // Tab 2 — Insights state
   const [fromLocal, setFromLocal] = useState('');
@@ -245,10 +247,10 @@ export function PageDetailPage() {
 
       try {
         const res = await pagesApi.listFacebookPosts(pageId, {
-          limit: 20,
+          limit: 10,
           after: after || undefined,
         });
-        const deletedSet = new Set(deletedFbPostIdsByPage[pageId] || []);
+        const deletedSet = new Set(deletedFbPostIdsByPageRef.current[pageId] || []);
         const filteredItems = res.data.items.filter((item) => !deletedSet.has(item.id));
         setFbPosts((prev) => (isMore ? [...prev, ...filteredItems] : filteredItems));
         setFbHasMore(res.data.pagination.has_more);
@@ -261,7 +263,7 @@ export function PageDetailPage() {
         setLoadingMoreFbPosts(false);
       }
     },
-    [pageId, deletedFbPostIdsByPage]
+    [pageId]
   );
 
   useEffect(() => {

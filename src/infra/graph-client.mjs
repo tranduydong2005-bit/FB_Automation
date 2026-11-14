@@ -206,7 +206,11 @@ export function createGraphClient({
       });
       rawText = await response.text();
     } catch (err) {
-      const safeMsg = redactString(err?.message || 'Network failure', [
+      const isTimeoutAbort = controller.signal.aborted && !signal?.aborted;
+      const rawMessage = isTimeoutAbort
+        ? `Quá thời gian chờ Meta Graph API (${Math.round(requestTimeoutMs / 1000)}s)`
+        : err?.message || 'Network failure';
+      const safeMsg = redactString(rawMessage, [
         config.FB_APP_SECRET,
       ]);
       logger.error('Graph API network/timeout error', {
@@ -878,6 +882,7 @@ export function createGraphClient({
       },
       logLabel: 'GET /{page-id}/published_posts',
       signal,
+      requestTimeoutMs: Math.max(timeoutMs, 30_000),
     });
 
     const items = Array.isArray(payload?.data) ? payload.data : [];

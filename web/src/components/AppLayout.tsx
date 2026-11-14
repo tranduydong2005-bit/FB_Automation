@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { BackgroundTaskTray } from './BackgroundTaskTray';
 import { DryRunBanner } from './DryRunBanner';
 
 interface NavItem {
@@ -144,6 +145,8 @@ export function AppLayout() {
           </main>
         </div>
       </div>
+
+      <BackgroundTaskTray />
     </div>
   );
 }

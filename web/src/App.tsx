@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { BackgroundTasksProvider } from './context/BackgroundTasksContext';
 import { AlertsPage } from './pages/AlertsPage';
 import { AuditLogsPage } from './pages/AuditLogsPage';
 import { BulkPostsPage } from './pages/BulkPostsPage';
@@ -54,7 +55,8 @@ function RequireAdmin({ children }: { children: ReactNode }) {
 export function App() {
   return (
     <AuthProvider>
-      <BrowserRouter>
+      <BackgroundTasksProvider>
+        <BrowserRouter>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
 
@@ -117,7 +119,8 @@ export function App() {
 
           <Route path="*" element={<Navigate to="/pages" replace />} />
         </Routes>
-      </BrowserRouter>
+        </BrowserRouter>
+      </BackgroundTasksProvider>
     </AuthProvider>
   );
 }

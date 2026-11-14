@@ -38,6 +38,7 @@ import {
 } from './StatusBadge';
 import { TargetInsightsModal } from './TargetInsightsModal';
 import { useAuth } from '../context/AuthContext';
+import { useBackgroundTasks } from '../context/BackgroundTasksContext';
 import { postsApi } from '../lib/api';
 import type {
   FbPage,
@@ -146,11 +147,15 @@ export function PostsSection({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedPostIds, setSelectedPostIds] = useState<string[]>([]);
   const [confirmBulkDeletePosts, setConfirmBulkDeletePosts] = useState<PostDto[] | null>(null);
-  const [bulkDeleting, setBulkDeleting] = useState(false);
-  const [bulkDeleteProgress, setBulkDeleteProgress] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
+  const { deletedAppPostIds, startBulkDeleteAppPosts } = useBackgroundTasks();
+
+  useEffect(() => {
+    if (deletedAppPostIds.length === 0) return;
+    const deletedSet = new Set(deletedAppPostIds);
+    setPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
+    setSelectedPostIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+    setViewingPost((prev) => (prev && deletedSet.has(prev.id) ? null : prev));
+  }, [deletedAppPostIds]);
 
   useEffect(() => {
     if (fixedPageId) {
@@ -501,9 +506,11 @@ export function PostsSection({
     setBusyActionId(post.id);
     try {
       await postsApi.remove(post.id);
+      setPosts((prev) => prev.filter((item) => item.id !== post.id));
+      setSelectedPostIds((prev) => prev.filter((id) => id !== post.id));
       setFeedback(`Đã xóa bài viết ${post.title || post.id}.`);
       if (viewingPost?.id === post.id) setViewingPost(null);
-      await loadPosts(null);
+      void loadPosts(null);
     } catch (err) {
       setErrorMsg(formatApiError(err, 'Không thể xóa bài viết'));
     } finally {
@@ -571,59 +578,24 @@ export function PostsSection({
     }
   }
 
-  async function handleConfirmBulkDeletePosts() {
+  function handleConfirmBulkDeletePosts() {
     if (!confirmBulkDeletePosts || confirmBulkDeletePosts.length === 0) return;
     const targets = confirmBulkDeletePosts;
-    setBulkDeleting(true);
-    setBulkDeleteProgress({ done: 0, total: targets.length });
     setErrorMsg(null);
-    setFeedback(null);
 
-    const succeededIds: string[] = [];
-    const failures: Array<{ label: string; error: string }> = [];
-
-    for (let idx = 0; idx < targets.length; idx += 1) {
-      const p = targets[idx];
-      try {
-        await postsApi.remove(p.id);
-        succeededIds.push(p.id);
-      } catch (err) {
-        failures.push({
-          label: p.title || p.base_message.slice(0, 30) || p.id,
-          error: formatApiError(err, 'Không thể xóa bài viết'),
-        });
-      }
-      setBulkDeleteProgress({ done: idx + 1, total: targets.length });
-    }
-
-    if (succeededIds.length > 0) {
-      const deletedSet = new Set(succeededIds);
-      setPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
-      setSelectedPostIds((prev) => prev.filter((id) => !deletedSet.has(id)));
-      if (viewingPost && deletedSet.has(viewingPost.id)) {
-        setViewingPost(null);
-      }
-    }
+    startBulkDeleteAppPosts({
+      items: targets.map((p) => ({
+        id: p.id,
+        label: p.title || p.base_message.slice(0, 30) || p.id,
+      })),
+    });
 
     setConfirmBulkDeletePosts(null);
-    setBulkDeleting(false);
-    setBulkDeleteProgress(null);
-
-    if (failures.length === 0) {
-      setSelectMode(false);
-      setSelectedPostIds([]);
-      setFeedback(`Đã xóa thành công ${succeededIds.length} bài viết.`);
-    } else {
-      if (succeededIds.length > 0) {
-        setFeedback(`Đã xóa ${succeededIds.length}/${targets.length} bài viết.`);
-      }
-      setErrorMsg(
-        `${failures.length}/${targets.length} bài không xóa được: ${failures
-          .slice(0, 3)
-          .map((f) => `${f.label} (${f.error})`)
-          .join('; ')}${failures.length > 3 ? '...' : ''}`
-      );
-    }
+    setSelectMode(false);
+    setSelectedPostIds([]);
+    setFeedback(
+      `Đã bắt đầu xóa ${targets.length} bài viết ở chế độ chạy nền — bạn có thể chuyển sang mục khác ngay.`
+    );
   }
 
   return (
@@ -1618,9 +1590,8 @@ export function PostsSection({
               </div>
               <button
                 type="button"
-                disabled={bulkDeleting}
                 onClick={() => setConfirmBulkDeletePosts(null)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1644,32 +1615,23 @@ export function PostsSection({
                   </li>
                 )}
               </ul>
-              {bulkDeleting && bulkDeleteProgress && (
-                <p className="font-medium text-indigo-700">
-                  Đang xóa: {bulkDeleteProgress.done}/{bulkDeleteProgress.total} bài...
-                </p>
-              )}
             </div>
 
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                disabled={bulkDeleting}
                 onClick={() => setConfirmBulkDeletePosts(null)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 Hủy
               </button>
               <button
                 type="button"
-                disabled={bulkDeleting}
-                onClick={() => void handleConfirmBulkDeletePosts()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+                onClick={handleConfirmBulkDeletePosts}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                {bulkDeleting
-                  ? 'Đang xóa...'
-                  : `Xóa ${confirmBulkDeletePosts.length} bài viết`}
+                Xóa {confirmBulkDeletePosts.length} bài viết
               </button>
             </div>
           </div>

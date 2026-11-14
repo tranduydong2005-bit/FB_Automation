@@ -39,6 +39,7 @@ import {
 } from '../components/StatusBadge';
 import { TargetInsightsModal } from '../components/TargetInsightsModal';
 import { useAuth } from '../context/AuthContext';
+import { useBackgroundTasks } from '../context/BackgroundTasksContext';
 import { alertsApi, insightsApi, pagesApi } from '../lib/api';
 import type {
   AlertSeverity,
@@ -115,11 +116,7 @@ export function PageDetailPage() {
   const [confirmBulkDeleteFbPosts, setConfirmBulkDeleteFbPosts] = useState<
     FacebookPagePostDto[] | null
   >(null);
-  const [bulkDeletingFb, setBulkDeletingFb] = useState(false);
-  const [bulkDeleteFbProgress, setBulkDeleteFbProgress] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
+  const { deletedFbPostIdsByPage, startBulkDeleteFbPosts } = useBackgroundTasks();
 
   // Tab 2 — Insights state
   const [fromLocal, setFromLocal] = useState('');
@@ -251,7 +248,9 @@ export function PageDetailPage() {
           limit: 20,
           after: after || undefined,
         });
-        setFbPosts((prev) => (isMore ? [...prev, ...res.data.items] : res.data.items));
+        const deletedSet = new Set(deletedFbPostIdsByPage[pageId] || []);
+        const filteredItems = res.data.items.filter((item) => !deletedSet.has(item.id));
+        setFbPosts((prev) => (isMore ? [...prev, ...filteredItems] : filteredItems));
         setFbHasMore(res.data.pagination.has_more);
         setFbNextCursor(res.data.pagination.next_cursor);
         setFbSimulatedDryRun(Boolean(res.data.simulated_dry_run));
@@ -262,8 +261,17 @@ export function PageDetailPage() {
         setLoadingMoreFbPosts(false);
       }
     },
-    [pageId]
+    [pageId, deletedFbPostIdsByPage]
   );
+
+  useEffect(() => {
+    if (!pageId) return;
+    const deletedIds = deletedFbPostIdsByPage[pageId];
+    if (!deletedIds || deletedIds.length === 0) return;
+    const deletedSet = new Set(deletedIds);
+    setFbPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
+    setSelectedFbPostIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+  }, [pageId, deletedFbPostIdsByPage]);
 
   useEffect(() => {
     if (activeTab === 'facebook_posts') {
@@ -293,60 +301,29 @@ export function PageDetailPage() {
     }
   }
 
-  async function handleConfirmBulkDeleteFbPosts() {
+  function handleConfirmBulkDeleteFbPosts() {
     if (!page || !isAdmin || !confirmBulkDeleteFbPosts || confirmBulkDeleteFbPosts.length === 0) {
       return;
     }
     const targets = confirmBulkDeleteFbPosts;
-    setBulkDeletingFb(true);
-    setBulkDeleteFbProgress({ done: 0, total: targets.length });
     setFbPostsError(null);
-    setFbPostsFeedback(null);
     setFailedDeleteFbPost(null);
 
-    const succeededIds: string[] = [];
-    const failures: Array<{ id: string; error: string }> = [];
-
-    for (let idx = 0; idx < targets.length; idx += 1) {
-      const item = targets[idx];
-      try {
-        await pagesApi.deleteFacebookPost(page.id, item.id);
-        succeededIds.push(item.id);
-      } catch (err) {
-        failures.push({
-          id: item.id,
-          error: formatApiError(err, 'Không xóa được bài viết'),
-        });
-      }
-      setBulkDeleteFbProgress({ done: idx + 1, total: targets.length });
-    }
-
-    if (succeededIds.length > 0) {
-      const deletedSet = new Set(succeededIds);
-      setFbPosts((prev) => prev.filter((p) => !deletedSet.has(p.id)));
-      setSelectedFbPostIds((prev) => prev.filter((id) => !deletedSet.has(id)));
-      setPostsRefreshSignal((n) => n + 1);
-    }
+    startBulkDeleteFbPosts({
+      pageId: page.id,
+      pageName: page.page_name,
+      items: targets.map((item) => ({
+        id: item.id,
+        label: item.message ? item.message.slice(0, 40) : item.id,
+      })),
+    });
 
     setConfirmBulkDeleteFbPosts(null);
-    setBulkDeletingFb(false);
-    setBulkDeleteFbProgress(null);
-
-    if (failures.length === 0) {
-      setFbSelectMode(false);
-      setSelectedFbPostIds([]);
-      setFbPostsFeedback(`Đã xóa thành công ${succeededIds.length} bài viết.`);
-    } else {
-      if (succeededIds.length > 0) {
-        setFbPostsFeedback(`Đã xóa ${succeededIds.length}/${targets.length} bài viết.`);
-      }
-      setFbPostsError(
-        `${failures.length}/${targets.length} bài không xóa được (có thể do không phải bài App tạo): ${failures
-          .slice(0, 3)
-          .map((f) => `${f.id} (${f.error})`)
-          .join('; ')}${failures.length > 3 ? '...' : ''}`
-      );
-    }
+    setFbSelectMode(false);
+    setSelectedFbPostIds([]);
+    setFbPostsFeedback(
+      `Đã bắt đầu xóa ${targets.length} bài viết ở chế độ chạy nền — bạn có thể chuyển sang mục khác ngay, tiến độ hiển thị ở góc dưới màn hình.`
+    );
   }
 
   async function handleResumePage() {
@@ -1527,9 +1504,8 @@ export function PageDetailPage() {
               </div>
               <button
                 type="button"
-                disabled={bulkDeletingFb}
                 onClick={() => setConfirmBulkDeleteFbPosts(null)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1554,34 +1530,25 @@ export function PageDetailPage() {
                 )}
               </ul>
               <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900">
-                Lưu ý: Meta chỉ cho phép API xóa bài viết do chính ứng dụng này tạo. Nếu có bài cũ không phải do App tạo, hệ thống sẽ giữ lại và báo danh sách lỗi chi tiết.
+                Lưu ý: Meta chỉ cho phép API xóa bài viết do chính ứng dụng này tạo. Sau khi bấm xác nhận, hệ thống sẽ xóa chạy nền để bạn có thể chuyển sang mục khác ngay.
               </p>
-              {bulkDeletingFb && bulkDeleteFbProgress && (
-                <p className="font-medium text-indigo-700">
-                  Đang xử lý: {bulkDeleteFbProgress.done}/{bulkDeleteFbProgress.total} bài...
-                </p>
-              )}
             </div>
 
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                disabled={bulkDeletingFb}
                 onClick={() => setConfirmBulkDeleteFbPosts(null)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 Hủy
               </button>
               <button
                 type="button"
-                disabled={bulkDeletingFb}
-                onClick={() => void handleConfirmBulkDeleteFbPosts()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+                onClick={handleConfirmBulkDeleteFbPosts}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                {bulkDeletingFb
-                  ? 'Đang xóa hàng loạt...'
-                  : `Xóa ${confirmBulkDeleteFbPosts.length} bài viết`}
+                Xóa {confirmBulkDeleteFbPosts.length} bài viết
               </button>
             </div>
           </div>
